@@ -99,6 +99,27 @@ static int set_runtime_config (void * user_space_buffer)
     return set_kext_runtime_config (&config);
 }
 
+static int get_memory_state (void * user_space_buffer)
+{
+    struct usfs_memory_state state = { 0 };
+
+    take_request_memory_snapshot (&state);
+    return copy_to_user_space (&state, user_space_buffer, sizeof (state));
+}
+
+static int set_memory_limit (void * user_space_buffer)
+{
+    struct usfs_memory_limit limit = { 0 };
+
+    if (privcheck (DEV_CONFIG) != 0)
+        return EPERM;
+
+    if (copyin (user_space_buffer, (caddr_t)&limit, sizeof (limit)) != 0)
+        return EFAULT;
+
+    return set_request_memory_limit (&limit);
+}
+
 static int process_public_dev_ctl_command (const int command, void * user_space_buffer, const chan_t channel)
 {
 
@@ -114,6 +135,12 @@ static int process_public_dev_ctl_command (const int command, void * user_space_
     if (command == USFS_IOC_GET_KEXT_STATE)
         return get_kext_state (user_space_buffer, channel);
 
+    if (command == USFS_IOC_GET_MEMORY_STATE)
+        return get_memory_state (user_space_buffer);
+
+    if (command == USFS_IOC_SET_MEMORY_LIMIT)
+        return set_memory_limit (user_space_buffer);
+
     return EINVAL;
 }
 
@@ -125,6 +152,8 @@ static int is_public_dev_ctl_command (const int command)
         case USFS_IOC_GET_RUNTIME_CONFIG:
         case USFS_IOC_SET_RUNTIME_CONFIG:
         case USFS_IOC_GET_KEXT_STATE:
+        case USFS_IOC_GET_MEMORY_STATE:
+        case USFS_IOC_SET_MEMORY_LIMIT:
             return true;
 
         default:
@@ -149,10 +178,12 @@ static int usfs_dev_ioctl (
 
     if (channel == USFS_STATUS_CHANNEL)
     {
-        if (command != USFS_IOC_GET_KEXT_STATE)
+        if (command != USFS_IOC_GET_KEXT_STATE &&
+            command != USFS_IOC_GET_MEMORY_STATE &&
+            command != USFS_IOC_SET_MEMORY_LIMIT)
             return EINVAL;
 
-        return get_kext_state (user_space_buffer, channel);
+        return process_public_dev_ctl_command (command, user_space_buffer, channel);
     }
 
     if (is_instrumentation_dev_ctl_command (command))

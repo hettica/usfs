@@ -48,6 +48,7 @@
 #include <unistd.h>
 
 #include "device/protocol/request_build.h"
+#include "device/protocol/request_memory.h"
 #include "device/protocol/transport_validation.h"
 #include "fs/helpers.h"
 #include "fs/io_helpers.h"
@@ -121,6 +122,9 @@ struct usfs_request
     int metrics_finished;
     int request_class;
     uint64_t started_ns;
+    uint64_t memory_request_bytes;             // Request storage charged until this object is freed.
+    uint64_t memory_pending_call_bytes;        // Wait resources charged until ownership moves to a call.
+    enum usfs_memory_bucket memory_bucket;    // Pool charged for this request and its call.
 };
 
 /* Owns a multiplexed device channel and its request/reply lifetimes. */

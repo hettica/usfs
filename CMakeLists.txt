@@ -170,6 +170,7 @@ set(USFS_KERNEL_CORE_SOURCES
     src/kernel/fs/helpers.c
     src/kernel/fs/io_helpers.c
     src/kernel/device/protocol/request_build.c
+    src/kernel/device/protocol/request_memory.c
     src/kernel/device/protocol/request_state.c
     src/kernel/device/protocol/request_wait.c
     src/kernel/device/runtime_config.c
@@ -476,7 +477,10 @@ usfs_add_unit(open_state_test KERNEL tests/harness/tap.c src/common/usfs_validat
 usfs_add_unit(readdir_identity_test KERNEL tests/harness/tap.c src/common/usfs_validate.c
     tests/unit/aix/readdir_identity_test.c)
 usfs_add_unit(request_test KERNEL tests/harness/tap.c src/common/usfs_validate.c
-    src/kernel/device/protocol/request_build.c tests/unit/aix/support/fake_kernel.c tests/unit/aix/request_test.c)
+    src/kernel/device/protocol/request_build.c src/kernel/device/protocol/request_memory.c
+    tests/unit/aix/support/fake_kernel.c tests/unit/aix/request_test.c)
+usfs_add_unit(request_memory_test KERNEL tests/harness/tap.c
+    src/kernel/device/protocol/request_memory.c tests/unit/aix/request_memory_test.c)
 usfs_add_unit(request_state_test KERNEL tests/harness/tap.c src/kernel/device/protocol/request_state.c
     tests/unit/aix/request_state_test.c)
 usfs_add_unit(request_wait_test KERNEL tests/harness/tap.c src/kernel/device/protocol/request_wait.c

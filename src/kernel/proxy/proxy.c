@@ -298,11 +298,17 @@ static int forward_configuration(dev_t device, int command, struct uio * io)
         return EBUSY;
     }
     control_busy = 1;
-    status.state = command == CFG_TERM && status.state == USFS_PROXY_ACTIVE ?
+    /* A live implementation still owns channels during queries and rejected
+     * coverage exports after a busy CFG_TERM. Admit their cleanup until the
+     * implementation explicitly seals dispatch before releasing resources. */
+    status.state = status.state == USFS_PROXY_ACTIVE ?
         USFS_PROXY_CLOSING : USFS_PROXY_CLOSED;
     callbacks = implementation;
     simple_unlock(&dispatch_lock);
-    if (command == CFG_TERM) checkpoint (&dispatch_lock, 4);
+    if (command == CFG_TERM)
+        checkpoint (&dispatch_lock, 4);
+    else
+        checkpoint (&dispatch_lock, USFS_PROXY_TEST_POINT_CONFIGURATION);
     const int rc = callbacks.config(device, command, io);
     /* A successful deferred coverage drain may unpin the implementation.
      * Its lifecycle callback is then no longer safe to invoke. */

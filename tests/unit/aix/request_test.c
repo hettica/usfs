@@ -8,6 +8,17 @@
 
 #include <string.h>
 
+static unsigned memory_lock_depth;
+
+void lock_alloc (void * lock, int flags, short class_id, uint occurrence)
+{
+    (void)lock; (void)flags; (void)class_id; (void)occurrence;
+}
+void lock_free (void * lock) { (void)lock; }
+void simple_lock_init (simple_lock_t lock) { (void)lock; }
+void simple_lock (simple_lock_t lock) { (void)lock; memory_lock_depth += 1; }
+void simple_unlock (simple_lock_t lock) { (void)lock; memory_lock_depth -= 1; }
+
 static struct usfs_request_allocation_spec make_request_spec(uint16_t opcode,
                                                   uint64_t node_id)
 {
@@ -46,7 +57,8 @@ int main(void)
     char *cursor;
     struct usfs_request_allocation_spec spec;
 
-    tap_plan(&tap, 18);
+    tap_plan(&tap, 19);
+    initialize_request_memory_budget ();
     usfs_fake_kernel_reset();
     spec = make_request_spec(USFS_OP_GETATTR, 2);
     tap_ok(&tap, allocate_request(&spec, NULL) == EINVAL,
@@ -130,5 +142,10 @@ int main(void)
     free_request(NULL);
     tap_ok(&tap, usfs_fake_kernel_clean(),
            "free accepts a null request");
+    struct usfs_memory_state memory_state = { 0 };
+    take_request_memory_snapshot (&memory_state);
+    tap_ok (&tap, memory_state.current_bytes == 0 && memory_state.allocation_failures == 3 &&
+        memory_lock_depth == 0, "allocation failures and final release balance the memory budget");
+    destroy_request_memory_budget ();
     return tap_finish(&tap);
 }

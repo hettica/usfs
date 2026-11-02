@@ -4,6 +4,8 @@
 #include "tap.h"
 #include "usfs_common.h"
 #include "usfs_status.h"
+#include "usfs_memory.h"
+#include "usfs_proto.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -17,6 +19,7 @@
 static psinfo_t process_info;
 static struct stat file_metadata;
 static struct kext_state kernel_state;
+static struct usfs_memory_state fixture_memory_state;
 static const char * state_text;
 static const char * existing_path;
 static int open_result;
@@ -71,8 +74,13 @@ static int fixture_ioctl (const int descriptor, const int command, ...)
     va_list arguments;
 
     va_start (arguments, command);
-    struct kext_state * reply = va_arg (arguments, struct kext_state *);
-    *reply = kernel_state;
+    void * reply = va_arg (arguments, void *);
+    if (command == USFS_IOC_GET_MEMORY_STATE)
+        memcpy (reply, &fixture_memory_state, sizeof (fixture_memory_state));
+    else if (command == USFS_IOC_SET_MEMORY_LIMIT)
+        fixture_memory_state.limit_bytes = ((const struct usfs_memory_limit *)reply)->limit_bytes;
+    else
+        memcpy (reply, &kernel_state, sizeof (kernel_state));
     va_end (arguments);
     errno = EIO;
     return ioctl_result;
@@ -255,6 +263,10 @@ static void reset_fixture (void)
     directory_available = true;
     process_entries = 1;
     memset (&kernel_state, 0, sizeof (kernel_state));
+    memset (&fixture_memory_state, 0, sizeof (fixture_memory_state));
+    fixture_memory_state.magic = USFS_MEMORY_MAGIC;
+    fixture_memory_state.abi_version = USFS_MEMORY_ABI_VERSION;
+    fixture_memory_state.size = sizeof (fixture_memory_state);
     kernel_state.magic = USFS_STATUS_MAGIC;
     kernel_state.abi_version = USFS_STATUS_ABI_VERSION;
     kernel_state.size = sizeof (kernel_state);
@@ -433,15 +445,58 @@ static void verify_command_failures (struct tap_state * tap)
     tap_ok (tap, wait_for_command (123, "test command") == 7, "command exit status is retained");
 }
 
+static void verify_memory_commands (struct tap_state * tap)
+{
+    uint64_t limit_bytes = 1;
+
+    tap_ok (tap, parse_memory_limit ("unlimited", &limit_bytes) == 0 && limit_bytes == 0,
+        "unlimited disables the budget");
+    tap_ok (tap, parse_memory_limit ("0", &limit_bytes) == 0 && limit_bytes == 0,
+        "zero is an unlimited alias");
+    tap_ok (tap, parse_memory_limit ("123", &limit_bytes) == 0 && limit_bytes == 123,
+        "plain decimal bytes are accepted");
+    tap_ok (tap, parse_memory_limit ("2K", &limit_bytes) == 0 && limit_bytes == 2048,
+        "K suffix uses binary units");
+    tap_ok (tap, parse_memory_limit ("2M", &limit_bytes) == 0 && limit_bytes == 2u * 1024u * 1024u,
+        "M suffix uses binary units");
+    tap_ok (tap, parse_memory_limit ("2G", &limit_bytes) == 0 && limit_bytes == 2ull * 1024u * 1024u * 1024u,
+        "G suffix uses binary units");
+    tap_ok (tap, parse_memory_limit ("-1", &limit_bytes) == EINVAL &&
+        parse_memory_limit ("1.5M", &limit_bytes) == EINVAL,
+        "negative and fractional limits are rejected");
+    tap_ok (tap, parse_memory_limit ("2MB", &limit_bytes) == EINVAL &&
+        parse_memory_limit ("", &limit_bytes) == EINVAL,
+        "trailing text and empty values are rejected");
+    tap_ok (tap, parse_memory_limit ("18446744073709551615G", &limit_bytes) == ERANGE,
+        "scaled overflow is rejected");
+
+    reset_fixture ();
+    char * status[] = { "usfsctl", "memory", "status", NULL };
+    tap_ok (tap, process_command (3, status) == USFS_SUCCESS && close_calls == 1,
+        "memory status reads the dedicated status channel");
+    char * set[] = { "usfsctl", "memory", "set", "128M", NULL };
+    tap_ok (tap, process_command (4, set) == USFS_SUCCESS &&
+        fixture_memory_state.limit_bytes == 128u * 1024u * 1024u,
+        "memory set reads back the applied limit");
+    fixture_memory_state.abi_version += 1;
+    tap_ok (tap, process_command (3, status) == USFSCTL_UNAVAILABLE,
+        "explicit memory status rejects an incompatible kernel ABI");
+    reset_fixture ();
+    ioctl_result = -1;
+    tap_ok (tap, process_command (4, set) == USFS_FAILURE,
+        "memory setter reports a failed kernel update");
+}
+
 int main (void)
 {
     struct tap_state tap;
 
-    tap_plan (&tap, 76);
+    tap_plan (&tap, 89);
     verify_trace_identity (&tap);
     verify_paths_and_options (&tap);
     verify_status_failures (&tap);
     verify_command_failures (&tap);
+    verify_memory_commands (&tap);
 
     return tap_finish (&tap);
 }

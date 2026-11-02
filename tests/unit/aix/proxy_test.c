@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Raman Dzehtsiar
 // SPDX-License-Identifier: MIT
+#include <stdbool.h>
 #include "tap.h"
 #include "../../../src/kernel/proxy/proxy.c"
 
@@ -7,6 +8,7 @@ static int pin_error, add_error, del_error, unpin_error;
 static int pager_add_error, pager_del_error, pager_adds, pager_dels, add_calls, completed;
 static int locks, implementation_state, callback_error, forwarded, lifecycle_queries;
 static int probe_closing, closing_observed;
+static int probe_configuration_cleanup, configuration_cleanup_observed;
 static struct devsw installed;
 int pincode(int (*entry)()) { (void)entry; return pin_error; }
 int unpincode(int (*entry)()) { (void)entry; return unpin_error; }
@@ -43,6 +45,18 @@ static int test_select(dev_t d, int e, ushort *r, int c)
 static int test_config(dev_t d, int n, struct uio *u)
 {
     (void)u;
+    if (probe_configuration_cleanup)
+    {
+        chan_t channel = 0;
+        const int close_rc = proxy_close (d, channel);
+        const int deallocate_rc = proxy_mpx (d, &channel, NULL);
+        const int allocate_rc = proxy_mpx (d, &channel, "");
+
+        configuration_cleanup_observed = close_rc == 0 && deallocate_rc == 0 &&
+            allocate_rc == EBUSY && status.calls == 0;
+        probe_configuration_cleanup = false;
+        return n == USFS_CFG_QUERY_LIFECYCLE ? 0 : EBUSY;
+    }
     if (probe_closing)
     {
         chan_t channel = 0;
@@ -73,7 +87,7 @@ static void test_pager(struct buf *b, int flags, int path)
 int main(void)
 {
     struct tap_state tap;
-    tap_plan(&tap, 39);
+    tap_plan(&tap, 42);
     struct usfs_proxy_callbacks table = {
         .abi=USFS_PROXY_ABI, .size=sizeof(table), .build="test",
         .open=test_open, .close=test_close, .read=test_io, .write=test_io,
@@ -145,6 +159,28 @@ int main(void)
            "closing admits cleanup, counts it for sealing, and restores admission on busy rollback");
     callback_error=EBUSY;
     tap_ok(&tap, forward_configuration(41,CFG_TERM,NULL)==EBUSY && status.state==USFS_PROXY_ACTIVE, "busy resources restore admission");
+    callback_error = 0;
+    const int configuration_commands[] = {
+        USFS_CFG_QUERY_LIFECYCLE,
+        USFS_CFG_INSTRUMENTATION_EXPORT,
+        USFS_CFG_INSTRUMENTATION_DRAIN
+    };
+    const char * configuration_descriptions[] = {
+        "lifecycle query permits channel cleanup and restores admission",
+        "rejected coverage export permits channel cleanup and restores admission",
+        "rejected coverage drain permits channel cleanup and restores admission"
+    };
+    for (unsigned command_index = 0; command_index < sizeof (configuration_commands) / sizeof (configuration_commands[0]); ++command_index)
+    {
+        probe_configuration_cleanup = true;
+        configuration_cleanup_observed = false;
+        const int command = configuration_commands[command_index];
+        const int expected_rc = command == USFS_CFG_QUERY_LIFECYCLE ? 0 : EBUSY;
+        const int rc = forward_configuration (41, command, NULL);
+
+        tap_ok (&tap, rc == expected_rc && configuration_cleanup_observed && status.state == USFS_PROXY_ACTIVE,
+                configuration_descriptions[command_index]);
+    }
     callback_error=EIO; implementation_state=USFS_KEXT_STATE_CLEANUP_REQUIRED;
     tap_ok(&tap, forward_configuration(41,CFG_TERM,NULL)==EIO && status.state==USFS_PROXY_CLOSED && implementation.config, "partial teardown retains implementation");
     tap_ok(&tap, usfs_proxy_entry(41,USFS_PROXY_UNSAFE_TERM,NULL)==EBUSY, "maintenance cannot remove attached implementation");

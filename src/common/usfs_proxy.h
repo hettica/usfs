@@ -19,6 +19,8 @@
 #define USFS_PROXY_CLOSED 2u
 #define USFS_PROXY_CLOSING 3u
 #define USFS_PROXY_ID_SIZE 64
+#define USFS_PROXY_TEST_POINT_CONFIGURATION 5u
+#define USFS_PROXY_TEST_POINT_MAX USFS_PROXY_TEST_POINT_CONFIGURATION
 
 struct usfs_proxy_status
 {
@@ -40,7 +42,7 @@ struct usfs_proxy_status
 struct usfs_proxy_test_control
 {
     uint32_t operation; /* 0 query, 1 arm, 2 release */
-    uint32_t point;     /* 1 before admission, 2 admitted, 3 returned, 4 closing */
+    uint32_t point;     /* 1 before admission, 2 admitted, 3 returned, 4 termination closing, 5 other configuration */
     uint32_t reached;
     uint32_t reserved;
 };

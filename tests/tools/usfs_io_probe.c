@@ -3426,6 +3426,57 @@ static int run_stat_held (const char * path, const char * ready_path, const char
     return result;
 }
 
+static int run_read_held (const char * path, const char * ready_path, const char * go_path)
+{
+    enum { read_size = 65536 };
+
+    unsigned char * buffer = malloc (read_size);
+    if (buffer == NULL)
+        return 1;
+
+    const int file_descriptor = open (path, O_RDONLY);
+    if (file_descriptor < 0)
+    {
+        free (buffer);
+        return 1;
+    }
+
+    FILE * ready_stream = fopen (ready_path, "w");
+    if (ready_stream == NULL)
+    {
+        close (file_descriptor);
+        free (buffer);
+        return 1;
+    }
+
+    const int ready_written = fputs ("ready\n", ready_stream) >= 0;
+    const int ready_closed = fclose (ready_stream) == 0;
+    if (!ready_written || !ready_closed)
+    {
+        close (file_descriptor);
+        free (buffer);
+        return 1;
+    }
+
+    while (access (go_path, F_OK) != 0)
+        usleep (10000);
+
+    errno = 0;
+    const ssize_t read_result = read (file_descriptor, buffer, read_size);
+    const int read_error = errno;
+    printf ("result=%ld errno=%d eagain=%d\n", (long)read_result, read_error,
+        read_result == -1 && read_error == EAGAIN);
+
+    errno = 0;
+    const int close_result = close (file_descriptor);
+    const int close_error = errno;
+    const int close_is_eagain = close_result == -1 && close_error == EAGAIN;
+    printf ("close_result=%d close_errno=%d close_eagain=%d\n",
+        close_result, close_error, close_is_eagain);
+    free (buffer);
+    return close_result == 0 || close_is_eagain ? 0 : 1;
+}
+
 static int run_unchanged_owner (const char * path)
 {
     struct stat before, after;
@@ -3715,7 +3766,8 @@ static int print_usage (void)
                      "|readdir|readdir-loop PATH COUNT|readdir-large PATH"
                      "|dual-open|retained-handles|directory-readers|serial-two-open|detached-objects PATH"
                      "|mirror-detached-objects SOURCE MIRROR"
-                     "|stat-held PATH READY COMMAND_FIFO|rename SOURCE DESTINATION"
+                     "|stat-held PATH READY COMMAND_FIFO|read-held PATH READY GO"
+                     "|rename SOURCE DESTINATION"
                      "|recreated-identity ROOT"
                      "|identity-churn ROOT"
                      "|rename-cycle ROOT"
@@ -3758,6 +3810,8 @@ int main (int argc, char ** argv)
         return run_append_records (argv[2], 1);
     if (argc == 5 && strcmp (argv[1], "stat-held") == 0)
         return run_stat_held (argv[2], argv[3], argv[4]);
+    if (argc == 5 && strcmp (argv[1], "read-held") == 0)
+        return run_read_held (argv[2], argv[3], argv[4]);
     if (argc == 4 && strcmp (argv[1], "rename") == 0)
         return rename (argv[2], argv[3]) == 0 ? 0 : 1;
     if (argc == 3 && (strcmp (argv[1], "readonly-root") == 0 ||

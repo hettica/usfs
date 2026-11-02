@@ -236,6 +236,9 @@ static int remove_registrations (const dev_t device_number)
 
 static int remove_runtime_resources (const dev_t device_number)
 {
+    if (g_locks_are_initialized && !request_memory_budget_is_drained ())
+        return EBUSY;
+
     const int rc = remove_registrations (device_number);
     if (rc != 0)
         return rc;

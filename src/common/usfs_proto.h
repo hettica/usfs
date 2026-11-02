@@ -505,6 +505,8 @@ struct usfs_dev_info
 #define USFS_IOC_GET_RUNTIME_CONFIG 0x55530003
 #define USFS_IOC_SET_RUNTIME_CONFIG 0x55530004
 #define USFS_IOC_GET_KEXT_STATE     0x55530005
+#define USFS_IOC_GET_MEMORY_STATE   0x55530006
+#define USFS_IOC_SET_MEMORY_LIMIT   0x55530007
 
 /* Mount data: the daemon puts the string
  *     "fd=%d,chan=%d,cookie=%016llx,rw=%d"

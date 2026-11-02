@@ -137,6 +137,8 @@ struct request_call
     enum usfs_request_class request_class; // Admission and timeout policy for this call.
     struct trb * timer;                    // Allocated timer, stopped before freeing the pinned wait state.
     struct wait_control_block * wait;      // Pinned state reached by the timer interrupt.
+    uint64_t memory_call_bytes;            // Wait resource charge retained after request publication.
+    enum usfs_memory_bucket memory_bucket; // Pool charged by the request reservation.
     int timer_started;                     // Whether final cleanup must stop the timer.
     struct usfs_call_wait_result result;   // Cleanup ownership and fault reporting retained after unlocking.
 };
@@ -288,11 +290,15 @@ static int allocate_call_wait_resources (struct request_call * call)
 {
     call->timer = talloc ();
     if (call->timer == NULL)
+    {
+        record_request_allocation_failure ();
         return ENOMEM;
+    }
 
     const int rc = allocate_wait_control_block (&call->wait);
     if (rc != 0)
     {
+        record_request_allocation_failure ();
         tfree (call->timer);
         call->timer = NULL;
         return ENOMEM;
@@ -418,7 +424,8 @@ static int run_call (struct request_call * call)
 
     /* Teardown has no surviving caller that could retry these ownership
      * releases. A pending process signal must not cancel their exchange. */
-    call->request->cleanup = call->header->opcode == USFS_OP_FORGET || call->header->opcode == USFS_OP_RELEASE;
+    call->request->cleanup = call->header->opcode == USFS_OP_FORGET ||
+        call->header->opcode == USFS_OP_RELEASE || call->header->opcode == USFS_OP_PAGER_RELEASE;
     call->wait->noninterruptible = call->request->cleanup;
 
     const int rc = validate_call_admission (call);
@@ -454,6 +461,7 @@ static void finish_call (const struct request_call * call)
 
     tfree (call->timer);
     free_wait_control_block (call->wait);
+    release_request_memory (call->memory_bucket, call->memory_call_bytes);
     free_requests_list (call->result.abandoned_requests);
 
     if (call->result.request_must_be_released)
@@ -504,6 +512,12 @@ int usfs_call_with_specific_request_class (
         free_request (request);
         return rc;
     }
+
+    /* The device may free an abandoned request before timer cleanup ends.
+     * Move the wait charge to this stack frame before publishing the request. */
+    call.memory_call_bytes = request->memory_pending_call_bytes;
+    call.memory_bucket = request->memory_bucket;
+    request->memory_pending_call_bytes = 0;
 
     return execute_call (&call);
 }

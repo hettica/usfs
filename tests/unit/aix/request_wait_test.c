@@ -10,6 +10,10 @@
 
 #include <string.h>
 
+void release_request_memory (enum usfs_memory_bucket bucket, uint64_t bytes)
+{ (void)bucket; (void)bytes; }
+void record_request_allocation_failure (void) { }
+
 heapaddr_t pinned_heap;
 heapaddr_t kernel_heap;
 Simple_lock g_connections_table_lock;
@@ -280,7 +284,7 @@ int main(void)
     struct trb timer;
     int rc;
 
-    tap_plan(&tap, 35);
+    tap_plan(&tap, 38);
     pinned_heap = (heapaddr_t)(ulong)0x1234;
 
     reset_state();
@@ -379,8 +383,9 @@ int main(void)
     check_call(&tap, USFS_REQ_REPLYING, USFS_REQ_ABORTED, 0,
         "disconnect after reply-copy signal completes with EIO");
 
-    for (cleanup_opcode = USFS_OP_RELEASE; cleanup_opcode != 0;
-         cleanup_opcode = cleanup_opcode == USFS_OP_RELEASE ? USFS_OP_FORGET : 0) {
+    const uint16_t cleanup_opcodes[] = { USFS_OP_RELEASE, USFS_OP_FORGET, USFS_OP_PAGER_RELEASE };
+    for (size_t cleanup_index = 0; cleanup_index < sizeof(cleanup_opcodes) / sizeof(cleanup_opcodes[0]); ++cleanup_index) {
+        cleanup_opcode = cleanup_opcodes[cleanup_index];
         check_call(&tap, USFS_REQ_PENDING, USFS_REQ_ANSWERED, 0,
             "pending ownership release ignores signals and acknowledges within the original deadline");
         check_call(&tap, USFS_REQ_PENDING, 0, 0,

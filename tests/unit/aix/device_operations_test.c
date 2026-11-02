@@ -41,6 +41,8 @@ static int privilege_rc;
 static int kext_snapshot_rc;
 static int runtime_snapshot_rc;
 static int runtime_set_rc;
+static struct usfs_memory_state memory_state;
+static int memory_set_rc;
 static unsigned free_lock_calls;
 static struct usfs_connection *copy_connection;
 static struct usfs_request *copy_request;
@@ -115,6 +117,17 @@ void lock_free(void *lock)
 {
     (void)lock;
     free_lock_calls += 1;
+}
+
+void take_request_memory_snapshot (struct usfs_memory_state * state)
+{
+    *state = memory_state;
+}
+
+int set_request_memory_limit (const struct usfs_memory_limit * limit)
+{
+    memory_state.limit_bytes = limit->limit_bytes;
+    return memory_set_rc;
 }
 
 void *usfs_kmalloc(enum usfs_allocation_site site, uint size, int alignment,
@@ -559,13 +572,15 @@ int main(void)
     struct usfs_in_hdr request_header;
     struct kext_runtime_config runtime_config;
     struct kext_state status;
+    struct usfs_memory_state memory_status;
+    struct usfs_memory_limit memory_limit = { 0 };
     struct uio user_io;
     struct usfs_request *taken;
     ushort selected = 0;
     chan_t channel;
     int index;
 
-    tap_plan (&tap, 124);
+    tap_plan (&tap, 128);
     reset_state();
     memset(&connection, 0, sizeof(connection));
     connection.refs_counter = 1;
@@ -664,6 +679,20 @@ int main(void)
     );
     tap_ok (&tap, g_status_channel_present, "status channel remains owned until its final mpx deallocation");
     tap_ok (&tap, usfs_dev_ioctl (0, USFS_IOC_GET_KEXT_STATE, &status, 0, channel, 0) == 0, "status channel permits the health snapshot ioctl");
+    memory_state.magic = USFS_MEMORY_MAGIC;
+    tap_ok (&tap, usfs_dev_ioctl (0, USFS_IOC_GET_MEMORY_STATE, &memory_status, 0, channel, 0) == 0 &&
+        memory_status.magic == USFS_MEMORY_MAGIC, "status channel reads memory state with every backend slot occupied");
+    privilege_rc = EPERM;
+    tap_ok (&tap, usfs_dev_ioctl (0, USFS_IOC_SET_MEMORY_LIMIT, &memory_limit, 0, channel, 0) == EPERM,
+        "memory setter requires device configuration privilege");
+    privilege_rc = 0;
+    copyin_rc = EFAULT;
+    tap_ok (&tap, usfs_dev_ioctl (0, USFS_IOC_SET_MEMORY_LIMIT, &memory_limit, 0, channel, 0) == EFAULT,
+        "memory setter rejects failed user copy");
+    copyin_rc = 0;
+    memory_limit.limit_bytes = 123;
+    tap_ok (&tap, usfs_dev_ioctl (0, USFS_IOC_SET_MEMORY_LIMIT, &memory_limit, 0, channel, 0) == 0 &&
+        memory_state.limit_bytes == 123, "status channel applies a privileged live memory update");
     tap_ok (
         &tap,
         usfs_dev_ioctl (0, USFS_IOC_CONNECTION_REQUEST, &request, 0, channel, 0) == EINVAL,

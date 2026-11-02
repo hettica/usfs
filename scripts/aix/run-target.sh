@@ -123,6 +123,7 @@ run_non_e2e()
         tests/integration/aix/contract/forced_unmount.sh \
         tests/integration/aix/contract/access_permissions.sh \
         tests/integration/aix/contract/control_plane_security.sh \
+        tests/integration/aix/contract/request_memory.sh \
         tests/integration/aix/contract/system_trace.sh \
         tests/integration/aix/contract/usercopy_io.sh \
         tests/integration/aix/contract/mount_metadata.sh \

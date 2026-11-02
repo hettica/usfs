@@ -5,17 +5,22 @@
 # Usage: Run through make test on a testing or coverage AIX deployment.
 set -u
 . "${USFS_SOURCE_DIR:?}/tests/helpers/aix.sh"
-tap_plan 12
+tap_plan 18
 tool=/usr/sbin/usfs_proxy_testctl
 opener=0
 terminator=0
 status_fd_open=0
+backend_fd_open=0
+configuration_pid=0
+configuration_barrier=5
 cleanup()
 {
     "$tool" release >/dev/null 2>&1 || true
     if [[ "$opener" -ne 0 ]]; then wait "$opener" || true; fi
     if [[ "$status_fd_open" -ne 0 ]]; then exec 3<&-; fi
     if [[ "$terminator" -ne 0 ]]; then wait "$terminator" || true; fi
+    if [[ "$backend_fd_open" -ne 0 ]]; then exec 4<&-; fi
+    if [[ "$configuration_pid" -ne 0 ]]; then wait "$configuration_pid" || true; fi
     mkdev -l usfs0 >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -76,4 +81,35 @@ terminator=0
 tap_ok "$result" 'status channel deallocates while proxy admission is closing'
 mkdev -l usfs0; result=$?
 tap_ok "$result" 'device reconfigures after closing-phase channel drain'
+
+# Closing a real backend channel while a non-termination command is paused
+# must unpublish the connection, even when that command rejects its request.
+for command in config-query config-export; do
+    exec 4<>/dev/usfs0 || exit 1
+    backend_fd_open=1
+    "$tool" arm "$configuration_barrier" || exit 1
+    "$tool" "$command" 4<&- &
+    configuration_pid=$!
+    usfs_wait_until "$command configuration barrier" 30 reached "$configuration_barrier"
+    result=$?
+    configuration_status=$(/usr/sbin/usfsctl kexts) || result=1
+    printf '%s\n' "$configuration_status" | grep -q '^proxy: .* state=3 ' || result=1
+    tap_ok "$result" "$command preserves the cleanup admission phase"
+
+    exec 4<&-
+    backend_fd_open=0
+    "$tool" release || exit 1
+    wait "$configuration_pid"; result=$?
+    configuration_pid=0
+    tap_ok "$result" "$command completes after the backend channel closes"
+
+    /usr/sbin/usfs_testctl reset >/dev/null 2>&1; result=$?
+    usfs_coverage_checkpoint "proxy-$command-pre-term" || result=1
+    usfs_coverage_expect_export "proxy-$command-term" || result=1
+    USFS_COVERAGE_EVENT="proxy-$command-term" \
+        /usr/lib/methods/usfs/ucfgusfs -l usfs0 || result=1
+    mkdev -l usfs0 >/dev/null || result=1
+    tap_ok "$result" "$command leaves no orphan channel blocking snapshots or termination"
+done
+
 tap_finish

@@ -25,6 +25,7 @@
 
 #include "usfs_common.h"
 #include "usfs_config.h"
+#include "usfs_memory.h"
 #include "usfs_proto.h"
 #include "usfs_status.h"
 #include "usfs_trace_abi.h"
@@ -603,6 +604,8 @@ static void print_usage (void)
         "Failed to process command: invalid arguments\n\n"
         "Commands:\n"
         "  status            Show filesystem health and settings (default command).\n"
+        "  memory status     Show the request-memory limit and live counters.\n"
+        "  memory set BYTES  Set a live limit (K/M/G suffixes), 0 or unlimited to disable.\n"
         "\n"
         "  kexts             Inspect both extensions, even while USFS is offline.\n"
         "  proxy unload --unsafe [--confirm-unsafe-unload]\n"
@@ -738,6 +741,12 @@ static int process_status_command (void)
         return USFSCTL_UNAVAILABLE;
     }
 
+    struct usfs_memory_state memory_state = { 0 };
+    const int has_memory_state = ioctl (block_device_descriptor, USFS_IOC_GET_MEMORY_STATE, &memory_state) == 0 &&
+        memory_state.magic == USFS_MEMORY_MAGIC &&
+        memory_state.abi_version == USFS_MEMORY_ABI_VERSION &&
+        memory_state.size == sizeof (memory_state);
+
     if (close (block_device_descriptor) != 0)
     {
         fprintf (stderr, "Failed to close device file %s: %s\n", status_device_file, strerror (errno));
@@ -757,10 +766,147 @@ static int process_status_command (void)
     }
 
     print_kext_state (&state);
+    if (has_memory_state)
+    {
+        if (memory_state.limit_bytes == 0)
+            printf ("memory: limit=unlimited current=%llu peak=%llu bytes\n",
+                (unsigned long long)memory_state.current_bytes, (unsigned long long)memory_state.peak_bytes);
+        else
+            printf ("memory: limit=%llu current=%llu peak=%llu bytes\n",
+                (unsigned long long)memory_state.limit_bytes,
+                (unsigned long long)memory_state.current_bytes, (unsigned long long)memory_state.peak_bytes);
+    }
 
     return state.health == USFS_HEALTH_HEALTHY
                ? USFS_SUCCESS
                : USFS_FAILURE;
+}
+
+static int read_memory_state (const int device_descriptor, struct usfs_memory_state * state)
+{
+    if (ioctl (device_descriptor, USFS_IOC_GET_MEMORY_STATE, state) != 0)
+    {
+        fprintf (stderr, "Failed to read request-memory state from %s: %s\n", status_device_file, strerror (errno));
+        return USFSCTL_UNAVAILABLE;
+    }
+
+    if (state->magic != USFS_MEMORY_MAGIC ||
+        state->abi_version != USFS_MEMORY_ABI_VERSION ||
+        state->size != sizeof (*state))
+    {
+        fprintf (stderr, "Failed to validate request-memory state from %s: incompatible response\n", status_device_file);
+        return USFSCTL_UNAVAILABLE;
+    }
+
+    return USFS_SUCCESS;
+}
+
+static void print_memory_state (const struct usfs_memory_state * state)
+{
+    if (state->limit_bytes == 0)
+        printf ("limit=unlimited\n");
+    else
+        printf ("limit=%llu\n", (unsigned long long)state->limit_bytes);
+
+    printf ("minimum_limit_bytes=%llu\n", (unsigned long long)state->minimum_limit_bytes);
+    printf ("shared_capacity_bytes=%llu\n", (unsigned long long)state->shared_capacity_bytes);
+    printf ("pager_capacity_bytes=%llu\n", (unsigned long long)state->pager_capacity_bytes);
+    printf ("cleanup_capacity_bytes=%llu\n", (unsigned long long)state->cleanup_capacity_bytes);
+    printf ("current_bytes=%llu\n", (unsigned long long)state->current_bytes);
+    printf ("peak_bytes=%llu\n", (unsigned long long)state->peak_bytes);
+    printf ("shared_used_bytes=%llu\n", (unsigned long long)state->shared_used_bytes);
+    printf ("pager_used_bytes=%llu\n", (unsigned long long)state->pager_used_bytes);
+    printf ("cleanup_used_bytes=%llu\n", (unsigned long long)state->cleanup_used_bytes);
+    printf ("ordinary_rejections=%llu\n", (unsigned long long)state->ordinary_rejections);
+    printf ("pager_rejections=%llu\n", (unsigned long long)state->pager_rejections);
+    printf ("cleanup_rejections=%llu\n", (unsigned long long)state->cleanup_rejections);
+    printf ("allocation_failures=%llu\n", (unsigned long long)state->allocation_failures);
+}
+
+static int parse_memory_limit (const char * text, uint64_t * limit_bytes)
+{
+    if (strcmp (text, "unlimited") == 0)
+    {
+        *limit_bytes = 0;
+        return 0;
+    }
+
+    if (text[0] < '0' || text[0] > '9')
+        return EINVAL;
+
+    errno = 0;
+    char * suffix = NULL;
+    const unsigned long long parsed_bytes = strtoull (text, &suffix, 10);
+    if (errno == ERANGE)
+        return ERANGE;
+
+    uint64_t multiplier = 1;
+    if (strcmp (suffix, "K") == 0)
+        multiplier = 1024u;
+    else if (strcmp (suffix, "M") == 0)
+        multiplier = 1024u * 1024u;
+    else if (strcmp (suffix, "G") == 0)
+        multiplier = 1024ull * 1024u * 1024u;
+    else if (*suffix != '\0')
+        return EINVAL;
+
+    if ((uint64_t)parsed_bytes > (uint64_t)-1 / multiplier)
+        return ERANGE;
+
+    *limit_bytes = (uint64_t)parsed_bytes * multiplier;
+    return 0;
+}
+
+static int process_memory_command (const int argc, char ** argv)
+{
+    if (argc < 3)
+        return USFSCTL_WRONG_USAGE;
+
+    const int is_set = strcmp (argv[2], "set") == 0;
+    if ((!is_set && (argc != 3 || strcmp (argv[2], "status") != 0)) || (is_set && argc != 4))
+        return USFSCTL_WRONG_USAGE;
+
+    struct usfs_memory_limit limit = { 0 };
+    if (is_set)
+    {
+        const int parse_rc = parse_memory_limit (argv[3], &limit.limit_bytes);
+        if (parse_rc != 0)
+        {
+            fprintf (stderr, "Failed to parse memory limit '%s': expected bytes, K/M/G suffix, 0, or unlimited\n", argv[3]);
+            return USFSCTL_WRONG_USAGE;
+        }
+
+        limit.magic = USFS_MEMORY_MAGIC;
+        limit.abi_version = USFS_MEMORY_ABI_VERSION;
+        limit.size = sizeof (limit);
+    }
+
+    const int device_descriptor = open (status_device_file, O_RDONLY | O_NONBLOCK);
+    if (device_descriptor < 0)
+    {
+        fprintf (stderr, "Failed to open device file %s: %s\n", status_device_file, strerror (errno));
+        return USFSCTL_UNAVAILABLE;
+    }
+
+    if (is_set && ioctl (device_descriptor, USFS_IOC_SET_MEMORY_LIMIT, &limit) != 0)
+    {
+        fprintf (stderr, "Failed to set request-memory limit on %s: %s\n", status_device_file, strerror (errno));
+        (void)close (device_descriptor);
+        return USFS_FAILURE;
+    }
+
+    struct usfs_memory_state state = { 0 };
+    const int rc = read_memory_state (device_descriptor, &state);
+    (void)close (device_descriptor);
+    if (rc != USFS_SUCCESS)
+    {
+        if (is_set)
+            fprintf (stderr, "Request-memory limit was applied but could not be verified.\n");
+        return rc;
+    }
+
+    print_memory_state (&state);
+    return USFS_SUCCESS;
 }
 
 static int process_trace_status_command (const int argc)
@@ -1096,6 +1242,9 @@ static int process_default_command (void)
 
 static int process_command (const int argc, char ** argv)
 {
+    if (argc >= 2 && strcmp (argv[1], "memory") == 0)
+        return process_memory_command (argc, argv);
+
     if (argc == 2 && !strcmp (argv[1], "kexts"))
         return process_kexts_command ();
     if (argc >= 2 && !strcmp (argv[1], "proxy"))

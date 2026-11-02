@@ -966,6 +966,7 @@ void init_global_lock ()
 
     lock_alloc (&g_lifecycle_lock, LOCK_ALLOC_PAGED, lifecycle_lock_class, lifecycle_lock_instance_index);
     simple_lock_init (&g_lifecycle_lock);
+    initialize_request_memory_budget ();
     g_mount_count = 0;
     g_gate_is_open = 0;
     g_kext_is_running_control_operation = 0;
@@ -975,6 +976,7 @@ void init_global_lock ()
 void destroy_global_locks (void)
 {
     tear_down_observability_infrastructure ();
+    destroy_request_memory_budget ();
     lock_free (&g_lifecycle_lock);
     lock_free (&g_connections_table_lock);
     lock_free (&global_lock);

@@ -10,6 +10,9 @@ void free_request (struct usfs_request * request)
     if (request == NULL)
         return;
 
+    const uint64_t charged_bytes = request->memory_request_bytes + request->memory_pending_call_bytes;
+    const enum usfs_memory_bucket memory_bucket = request->memory_bucket;
+
     if (request->request_buffer != NULL)
         xmfree (request->request_buffer, kernel_heap);
 
@@ -17,6 +20,7 @@ void free_request (struct usfs_request * request)
         xmfree (request->reply_buffer, kernel_heap);
 
     xmfree (request, kernel_heap);
+    release_request_memory (memory_bucket, charged_bytes);
 }
 
 static int validate_request_allocation_spec (const struct usfs_request_allocation_spec * spec, const uint32_t opcode_specific_argument_length, const uint64_t request_buffer_size)
@@ -63,7 +67,10 @@ static int allocate_request_buffers (const struct usfs_request_allocation_spec *
     );
 
     if (request->request_buffer == NULL)
+    {
+        record_request_allocation_failure ();
         return ENOMEM;
+    }
 
     request->request_buffer_size = request_buffer_size;
 
@@ -77,7 +84,10 @@ static int allocate_request_buffers (const struct usfs_request_allocation_spec *
         );
 
         if (request->reply_buffer == NULL)
+        {
+            record_request_allocation_failure ();
             return ENOMEM;
+        }
     }
 
     request->max_allowed_reply_buffer_size = spec->max_allowed_reply_buffer_size;
@@ -162,6 +172,13 @@ int allocate_request (const struct usfs_request_allocation_spec * spec, struct u
     }
 
     const uint32_t request_buffer_size = (uint32_t)calculated_request_size;
+    const uint64_t request_bytes = sizeof (struct usfs_request) +
+        (uint64_t)request_buffer_size + spec->max_allowed_reply_buffer_size;
+    struct usfs_memory_reservation reservation = { 0 };
+
+    const int budget_rc = reserve_request_memory (spec->opcode, request_bytes, &reservation);
+    if (budget_rc != 0)
+        return budget_rc;
 
     struct usfs_request * request = usfs_kmalloc (
         USFS_ALLOC_REQUEST,
@@ -171,9 +188,16 @@ int allocate_request (const struct usfs_request_allocation_spec * spec, struct u
     );
 
     if (request == NULL)
+    {
+        record_request_allocation_failure ();
+        release_request_memory (reservation.bucket, reservation.request_bytes + reservation.call_bytes);
         return ENOMEM;
+    }
 
     memset (request, 0, sizeof (*request));
+    request->memory_request_bytes = reservation.request_bytes;
+    request->memory_pending_call_bytes = reservation.call_bytes;
+    request->memory_bucket = reservation.bucket;
 
     {
         const int rc = allocate_request_buffers (spec, request, request_buffer_size);

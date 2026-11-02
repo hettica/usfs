@@ -70,6 +70,20 @@ private configuration callback for termination, lifecycle queries, and deferred
 coverage export. Partial cleanup retains
 the implementation and permits retry with ordinary dispatch closed.
 
+Configuration queries and deferred coverage commands use the same closing phase
+when the implementation is active. They must still admit close and channel
+deallocation while rejecting new ordinary work. Only the implementation's
+explicit seal may stop cleanup before resources are released.
+
+Previously, these commands moved an active proxy directly to the closed phase.
+A coverage export attempted after a deliberately busy termination could overlap
+with the final close of an existing channel and reject its deallocation. The
+connection then remained published after its process exited: snapshots returned
+`EBUSY`, later termination attempts failed, and release restoration could not
+switch away from the coverage proxy. Keeping cleanup admitted through these
+control commands prevents that orphaned connection. This is a native USFS proxy
+lifetime issue; it does not change FUSE API behavior.
+
 Only after callbacks have returned and the implementation reports `DOWN` does
 the proxy erase its callback table. Userspace can then request implementation
 unloading. Deferred coverage export must finish before this final transition.
@@ -146,8 +160,10 @@ Test-only barriers deterministically stop callbacks before admission, after
 admission, and after implementation return, and pause termination during closing.
 The pre-admission test unloads the implementation and resumes the callback;
 the other schedules prove unloading is rejected until references are returned.
-The closing test releases a real status channel before sealing. Barriers are
-explicitly released.
+The closing test releases a real status channel before sealing. A separate
+configuration barrier closes a real backend channel during a lifecycle
+query and a rejected coverage export, then verifies control admission, snapshots,
+termination, and reconfiguration. Barriers are explicitly released.
 
 `make test` runs the lifecycle regression with the existing integration suite;
 `make test-e2e` first runs production mount, verified I/O, safe unload/reload,
