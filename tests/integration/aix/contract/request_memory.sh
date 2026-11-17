@@ -26,7 +26,7 @@ WORKER_PIDS=
 
 memory_field()
 {
-    printf '%s\n' "$1" | awk -F= -v name="$2" '$1 == name { print $2; exit }'
+    printf '%s\n' "$1" | awk -F= -v name="$2" '$1 == name { sub(/[[:space:]].*$/, "", $2); print $2; exit }'
 }
 
 is_mounted()

@@ -721,6 +721,44 @@ static int process_proxy_unload_command (int argc, char ** argv)
     return rc;
 }
 
+static void print_memory_size (const uint64_t size_bytes)
+{
+    enum { BYTES_PER_UNIT = 1024 };
+    static const char * const units[] = {
+        "B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"
+    };
+    const size_t unit_count = sizeof (units) / sizeof (units[0]);
+    size_t unit_index = 0;
+    double scaled_size = (double)size_bytes;
+
+    while (scaled_size >= BYTES_PER_UNIT && unit_index + 1 < unit_count)
+    {
+        scaled_size /= BYTES_PER_UNIT;
+        unit_index++;
+    }
+
+    printf ("%llu (", (unsigned long long)size_bytes);
+    if (unit_index == 0)
+        printf ("%llu %s)", (unsigned long long)size_bytes, units[unit_index]);
+    else
+        printf ("%.2f %s)", scaled_size, units[unit_index]);
+}
+
+static void print_memory_summary (const struct usfs_memory_state * state)
+{
+    printf ("memory: limit=");
+    if (state->limit_bytes == 0)
+        printf ("unlimited");
+    else
+        print_memory_size (state->limit_bytes);
+
+    printf (" current=");
+    print_memory_size (state->current_bytes);
+    printf (" peak=");
+    print_memory_size (state->peak_bytes);
+    printf ("\n");
+}
+
 static int process_status_command (void)
 {
     if (process_kexts_command ()) return USFSCTL_UNAVAILABLE;
@@ -767,15 +805,7 @@ static int process_status_command (void)
 
     print_kext_state (&state);
     if (has_memory_state)
-    {
-        if (memory_state.limit_bytes == 0)
-            printf ("memory: limit=unlimited current=%llu peak=%llu bytes\n",
-                (unsigned long long)memory_state.current_bytes, (unsigned long long)memory_state.peak_bytes);
-        else
-            printf ("memory: limit=%llu current=%llu peak=%llu bytes\n",
-                (unsigned long long)memory_state.limit_bytes,
-                (unsigned long long)memory_state.current_bytes, (unsigned long long)memory_state.peak_bytes);
-    }
+        print_memory_summary (&memory_state);
 
     return state.health == USFS_HEALTH_HEALTHY
                ? USFS_SUCCESS
@@ -801,22 +831,29 @@ static int read_memory_state (const int device_descriptor, struct usfs_memory_st
     return USFS_SUCCESS;
 }
 
+static void print_memory_field (const char * name, const uint64_t size_bytes)
+{
+    printf ("%s=", name);
+    print_memory_size (size_bytes);
+    printf ("\n");
+}
+
 static void print_memory_state (const struct usfs_memory_state * state)
 {
     if (state->limit_bytes == 0)
         printf ("limit=unlimited\n");
     else
-        printf ("limit=%llu\n", (unsigned long long)state->limit_bytes);
+        print_memory_field ("limit", state->limit_bytes);
 
-    printf ("minimum_limit_bytes=%llu\n", (unsigned long long)state->minimum_limit_bytes);
-    printf ("shared_capacity_bytes=%llu\n", (unsigned long long)state->shared_capacity_bytes);
-    printf ("pager_capacity_bytes=%llu\n", (unsigned long long)state->pager_capacity_bytes);
-    printf ("cleanup_capacity_bytes=%llu\n", (unsigned long long)state->cleanup_capacity_bytes);
-    printf ("current_bytes=%llu\n", (unsigned long long)state->current_bytes);
-    printf ("peak_bytes=%llu\n", (unsigned long long)state->peak_bytes);
-    printf ("shared_used_bytes=%llu\n", (unsigned long long)state->shared_used_bytes);
-    printf ("pager_used_bytes=%llu\n", (unsigned long long)state->pager_used_bytes);
-    printf ("cleanup_used_bytes=%llu\n", (unsigned long long)state->cleanup_used_bytes);
+    print_memory_field ("minimum_limit_bytes", state->minimum_limit_bytes);
+    print_memory_field ("shared_capacity_bytes", state->shared_capacity_bytes);
+    print_memory_field ("pager_capacity_bytes", state->pager_capacity_bytes);
+    print_memory_field ("cleanup_capacity_bytes", state->cleanup_capacity_bytes);
+    print_memory_field ("current_bytes", state->current_bytes);
+    print_memory_field ("peak_bytes", state->peak_bytes);
+    print_memory_field ("shared_used_bytes", state->shared_used_bytes);
+    print_memory_field ("pager_used_bytes", state->pager_used_bytes);
+    print_memory_field ("cleanup_used_bytes", state->cleanup_used_bytes);
     printf ("ordinary_rejections=%llu\n", (unsigned long long)state->ordinary_rejections);
     printf ("pager_rejections=%llu\n", (unsigned long long)state->pager_rejections);
     printf ("cleanup_rejections=%llu\n", (unsigned long long)state->cleanup_rejections);
