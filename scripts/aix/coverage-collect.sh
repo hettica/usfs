@@ -41,7 +41,7 @@ ledger="$root/user-data/$run/ledger.tsv"
 kernel_snapshots=0
 kernel_units=0
 
-if mount | grep -i usfs >/dev/null 2>&1; then
+if mount | awk '$3 == "usfs" { found=1 } END { exit !found }'; then
     echo "coverage collection refused: USFS mount is active" >&2
     exit 1
 fi

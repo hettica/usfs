@@ -41,6 +41,12 @@ restore_release()
 {
     restore_status=$?
     trap - EXIT HUP INT TERM
+
+    if [ "${USFS_KEEP_TEST_VARIANT:-0}" = 1 ]; then
+        echo "Keeping the active USFS test variant"
+        exit "$restore_status"
+    fi
+
     echo "Restoring ordinary USFS release build"
     if ! activate release; then
         echo "ERROR: failed to restore the ordinary release build" >&2

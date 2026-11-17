@@ -26,7 +26,7 @@ if printf '%s\n' "$state" | grep -q '^proxy: loaded=yes'; then
         echo "resident proxy already matches $variant image $loaded"
         exit 0
     fi
-    if mount | grep -i usfs >/dev/null 2>&1 ||
+    if mount | awk '$3 == "usfs" { found=1 } END { exit !found }' ||
        ps -ef | grep -E '[u]sfs_(mirror|memfs|proxy_testctl|probe|testctl|scenario_daemon|mt_test_daemon|path_test_daemon)' >/dev/null 2>&1; then
         echo 'refusing unsafe proxy change while USFS test workers or mounts remain' >&2
         exit 1

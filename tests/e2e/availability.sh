@@ -38,6 +38,15 @@ probe_done()
     return "$?"
 }
 
+queue_is_full()
+{
+    queue_state=$("$CHUSFS" -l usfs0 2>/dev/null) || return 1
+
+    [[ ! -f "$BASE/stat.1.rc" && ! -f "$BASE/stat.2.rc" ]] || return 1
+
+    printf '%s\n' "$queue_state" | grep -q '^outstanding_requests=2$'
+}
+
 start_daemon()
 {
     file_size=${1:-8192}
@@ -174,9 +183,10 @@ tap_ok "$cleanup_failure" "ordinary saturation preserves one cleanup exchange an
 
 printf 'USFS-SCENARIO 1\nLOOKUP hold 30000 1\n' >"$SCENARIO"
 queue_failure=0
+queue_state=
 start_daemon 8192 || queue_failure=1
 policy=$("$CHUSFS" -l usfs0 \
-    -a request_timeout_ms=1500 \
+    -a request_timeout_ms=60000 \
     -a pager_timeout_ms=500 \
     -a max_outstanding_requests=2 2>/dev/null) || queue_failure=1
 echo "$policy" | grep -q '^active_connections=1$' || queue_failure=1
@@ -184,14 +194,43 @@ spawn_stat 1
 usfs_wait_until "held availability lookup" 10 \
     test -f "$BARRIERS/after-read.ready" || queue_failure=1
 spawn_stat 2
-sleep 1
-/usr/sbin/usfs_io_probe stat "$MOUNT/file" >"$BASE/stat.3.out" 2>&1
-grep -q 'result=-1 errno=11' "$BASE/stat.3.out" || queue_failure=1
+usfs_wait_until "both availability queue slots" 10 queue_is_full || queue_failure=1
+if [[ "$queue_failure" -eq 0 ]]; then
+    /usr/sbin/usfs_io_probe stat "$MOUNT/file" >"$BASE/stat.3.out" 2>&1
+    grep -q '^result=-1 errno=11$' "$BASE/stat.3.out" || queue_failure=1
+fi
+touch "$BARRIERS/after-read.release"
+usfs_wait_until "first queued lookup completion" 15 probe_done "$BASE/stat.1.rc" || queue_failure=1
+usfs_wait_until "second queued lookup completion" 15 probe_done "$BASE/stat.2.rc" || queue_failure=1
+wait_probes
+grep -q '^result=0 errno=0$' "$BASE/stat.1.out" || queue_failure=1
+grep -q '^result=0 errno=0$' "$BASE/stat.2.out" || queue_failure=1
+if [[ "$queue_failure" -ne 0 ]]; then
+    tap_diag "queue state: $queue_state"
+    tap_diag "third request: $(cat "$BASE/stat.3.out" 2>/dev/null)"
+    tap_diag "first request: $(cat "$BASE/stat.1.out" 2>/dev/null)"
+    tap_diag "second request: $(cat "$BASE/stat.2.out" 2>/dev/null)"
+    tap_diag "queue requests: $(cat "$REQUESTS" 2>/dev/null)"
+    tap_diag "queue daemon: $(cat "$DAEMON_LOG" 2>/dev/null)"
+fi
 tap_ok "$queue_failure" "per-connection queue limit rejects excess work with EAGAIN"
+stop_daemon
 
 timeout_failure=0
-usfs_wait_until "timed request completion" 8 probe_done "$BASE/stat.1.rc" || timeout_failure=1
-usfs_wait_until "aborted sibling completion" 8 probe_done "$BASE/stat.2.rc" || timeout_failure=1
+queue_state=
+printf 'USFS-SCENARIO 1\nLOOKUP hold 30000 1\n' >"$SCENARIO"
+start_daemon 8192 || timeout_failure=1
+"$CHUSFS" -l usfs0 \
+    -a request_timeout_ms=20000 \
+    -a pager_timeout_ms=500 \
+    -a max_outstanding_requests=2 >/dev/null 2>&1 || timeout_failure=1
+spawn_stat 1
+usfs_wait_until "held availability lookup for timeout" 10 \
+    test -f "$BARRIERS/after-read.ready" || timeout_failure=1
+spawn_stat 2
+usfs_wait_until "both availability timeout slots" 10 queue_is_full || timeout_failure=1
+usfs_wait_until "timed request completion" 25 probe_done "$BASE/stat.1.rc" || timeout_failure=1
+usfs_wait_until "aborted sibling completion" 25 probe_done "$BASE/stat.2.rc" || timeout_failure=1
 wait_probes
 cat "$BASE/stat.1.out" "$BASE/stat.2.out" >"$BASE/stat.timeout.out"
 grep -q 'result=-1 errno=78' "$BASE/stat.timeout.out" || timeout_failure=1
@@ -206,6 +245,7 @@ grep -q '^last fault: timeout ' "$BASE/status.timeout.out" || timeout_failure=1
 /usr/sbin/usfs_io_probe stat "$MOUNT/file" >"$BASE/stat.after.out" 2>&1
 grep -q 'result=-1 errno=5' "$BASE/stat.after.out" || timeout_failure=1
 [[ "$timeout_failure" -eq 0 ]] || {
+    tap_diag "timeout setup queue state: $queue_state"
     tap_diag "timeout outputs: $(cat "$BASE/stat.timeout.out" 2>/dev/null)"
     tap_diag "health: $health"
     tap_diag "status: $(cat "$BASE/status.timeout.out" 2>/dev/null)"
