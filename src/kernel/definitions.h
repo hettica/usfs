@@ -191,6 +191,7 @@ struct usfs_node_mapping_counts
     uint32_t total; // Live mappings retaining this vnode; protected by global_lock.
     uint32_t read;  // Live read-only or private mappings; protected by global_lock.
     uint32_t write; // Live shared writable mappings; protected by global_lock.
+    uint32_t shmat_write; // Writable shmat attachments included in write; protected by global_lock.
 };
 
 struct usfs_node

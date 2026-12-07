@@ -288,6 +288,9 @@ static int usfs_retain_mapping_state (struct vnode * file_vnode, const uint64_t 
         else
             node->mappings.read += 1;
 
+        if (is_write_mapping && (mapping_flags & SHM_SHMAT) != 0)
+            node->mappings.shmat_write += 1;
+
         node->mappings.total += 1;
 
         usfs_vnode_hold_locked (node->vn, USFS_INSTRUMENT_NODE_REUSE_NONE);
@@ -310,6 +313,14 @@ static int usfs_release_mapping_state (struct vnode * file_vnode, const int32lon
         const uint32_t kind_count = is_write_mapping ? node->mappings.write : node->mappings.read;
         if (node->mappings.total == 0 || kind_count == 0 || !gnode_mapping_count_is_positive (file_vnode, mapping_flags))
             return EINVAL;
+
+        if (is_write_mapping && (mapping_flags & SHM_SHMAT) != 0)
+        {
+            if (node->mappings.shmat_write == 0)
+                return EINVAL;
+
+            node->mappings.shmat_write -= 1;
+        }
 
         gn_unmapcnt (file_vnode->v_gnode, (long)mapping_flags);
 

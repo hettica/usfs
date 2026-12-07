@@ -431,6 +431,19 @@ phase_durability()
 phase_mmap()
 {
     local mountpoint=$1
+    local control_dir=/tmp/usfs-shmat.$$
+    mkdir -m 700 "$control_dir" || { fail "create SHM_MAP control directory"; return; }
+    local fixture_source
+    fixture_source=$(cd "$(dirname "$0")/fixtures" && pwd)
+    if "${CC:-/opt/freeware/bin/gcc}" -maix64 -Wall -Wextra -Werror "$fixture_source/shmat_growth_probe.c" -o "$control_dir/probe" &&
+        "$control_dir/probe" "$control_dir" >"$control_dir/native.log" &&
+        "$control_dir/probe" "$mountpoint" >"$control_dir/usfs.log" &&
+        cmp "$control_dir/native.log" "$control_dir/usfs.log"; then
+        say "OK   writable SHM_MAP growth and reopened page contents match the native filesystem"
+        rm -rf "$control_dir"
+    else
+        fail "writable SHM_MAP regression, evidence in $control_dir"
+    fi
 
     say "STEP mmap: read, shared-write, and private-write mappings"
 

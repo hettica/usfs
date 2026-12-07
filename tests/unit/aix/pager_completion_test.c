@@ -24,6 +24,12 @@ static uint16_t opcode;
 static uint64_t request_offset;
 static uint32_t request_size;
 
+void lock_read (complex_lock_t lock)
+{
+    (void)lock;
+    ++lock_depth;
+}
+
 void lock_write(complex_lock_t lock) { (void)lock; ++lock_depth; }
 void lock_done(complex_lock_t lock) { (void)lock; --lock_depth; }
 static struct usfs_node *_node_of(struct vnode *vp) { (void)vp; return &node; }
@@ -115,7 +121,7 @@ static void reset(unsigned count, int reading) {
 }
 int main(void) {
     struct tap_state tap;
-    tap_plan(&tap, 6);
+    tap_plan(&tap, 8);
     reset(1, 1); usfs_pager_strategy(buffers, 0, 0);
     tap_ok(&tap, completed == 1 && released == 1 && vnode.v_count == 0 &&
            handle.refs == 1 && !handle.operation_refs && !premature && !context_depth,
@@ -139,5 +145,21 @@ int main(void) {
     tap_ok(&tap, completed == 1 && !released && error_completions == 1 &&
            vnode.v_count == 0 && !premature && !context_depth,
            "pager rejects a vnode already entering reclamation without reviving it");
+    reset (1, 1);
+    node.cache_size = 0;
+    node.mappings.shmat_write = 1;
+    buffers[0].b_flags |= B_PFSTORE;
+    backend_error = ENOSPC;
+    usfs_pager_strategy (buffers, 0, 0);
+    tap_ok (&tap, error_completions == 1 && dropped_external && node.cache_size == 0 && node.cache_extent == 0 && !premature,
+            "rejected shmat growth fails the fault before publishing a larger EOF");
+
+    reset (1, 1);
+    node.cache_size = 0;
+    node.mappings.shmat_write = 1;
+    buffers[0].b_flags |= B_PFSTORE | B_PFEOF;
+    usfs_pager_strategy (buffers, 0, 0);
+    tap_ok (&tap, error_completions == 1 && !dropped_external && node.cache_size == 0 && !premature,
+            "mmap store beyond EOF still faults on a vnode with a writable shmat attachment");
     return tap_finish(&tap);
 }

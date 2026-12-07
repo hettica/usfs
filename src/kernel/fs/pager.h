@@ -231,9 +231,8 @@ static uint32_t calculate_transfer_count (const uint64_t file_size, const uint64
     return requested_count > remaining ? (uint32_t)remaining : requested_count;
 }
 
-static int read_pager_buffer (struct pager_transfer transfer, const uint64_t pager_token)
+static int fill_pager_buffer (struct pager_transfer transfer, const uint64_t pager_token, const uint64_t file_size)
 {
-    const uint64_t file_size = get_cache_size (transfer.node);
     if (transfer.offset >= file_size)
         return EFAULT;
 
@@ -249,6 +248,66 @@ static int read_pager_buffer (struct pager_transfer transfer, const uint64_t pag
         memset (transfer.page_data + transfer.byte_count, 0, requested_count - transfer.byte_count);
 
     return 0;
+}
+
+static int fill_shmat_store_page (struct pager_transfer transfer, const uint64_t pager_token)
+{
+    struct usfs_node * node = transfer.node;
+    const uint64_t page_end = transfer.offset + transfer.byte_count;
+
+    /* Serialize the backing-file extension and cached EOF with truncation.
+     * The faulting thread may already own the vnode mutation lock. */
+    write_synchronized_with (node->pageout_lock)
+    {
+        uint64_t file_size;
+        int writable_attachment;
+        read_synchronized_with (global_lock)
+        {
+            file_size = node->cache_size;
+            writable_attachment = node->mappings.shmat_write != 0;
+        }
+
+        if (!writable_attachment || page_end <= file_size)
+            return fill_pager_buffer (transfer, pager_token, file_size);
+
+        if (transfer.offset < file_size)
+        {
+            const int rc = fill_pager_buffer (transfer, pager_token, file_size);
+            if (rc != 0)
+                return rc;
+        }
+        else
+            memset (transfer.page_data, 0, transfer.byte_count);
+
+        /* Reserve the new EOF through the authorized pager lease before
+         * admitting the store. A one-byte write preserves sparse holes. */
+        transfer.page_data += transfer.byte_count - 1;
+        transfer.offset = page_end - 1;
+        transfer.byte_count = 1;
+        const int rc = write_pager_data (&transfer, pager_token);
+        if (rc != 0)
+            return rc;
+
+        write_synchronized_with (global_lock)
+        {
+            node->cache_size = page_end;
+            if (node->cache_extent < page_end)
+                node->cache_extent = page_end;
+        }
+    }
+
+    return 0;
+}
+
+static int read_pager_buffer (const struct pager_transfer transfer, const uint64_t pager_token, const long flags)
+{
+    const uint64_t file_size = get_cache_size (transfer.node);
+
+    /* mmap store faults request EOF checking; writable shmat faults do not. */
+    if ((flags & (B_PFSTORE | B_PFEOF)) == B_PFSTORE && transfer.offset + transfer.byte_count > file_size)
+        return fill_shmat_store_page (transfer, pager_token);
+
+    return fill_pager_buffer (transfer, pager_token, file_size);
 }
 
 static int write_buffer_to_backend (struct pager_transfer transfer, const uint64_t pager_token)
@@ -364,7 +423,7 @@ static int transfer_pager_buffer (const struct buf * buffer, struct usfs_pager_r
                                              .offset = offset };
 
     if ((buffer->b_flags & B_READ) != 0)
-        rc = read_pager_buffer (transfer, pager_token);
+        rc = read_pager_buffer (transfer, pager_token, buffer->b_flags);
     else
         rc = write_pager_buffer (&transfer, pager_token);
 
