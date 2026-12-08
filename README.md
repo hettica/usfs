@@ -9,11 +9,9 @@ it easier to port projects that depend on FUSE.
 
 ## Current project state
 
-The first alpha release is available for focused testing.
-The core functionality works, with known issues.
-You can run the provided examples or conduct your own experiments.
-Do not use this alpha in production. Kernel extension failures can crash the system.
-Upgrade from this version will not be supported.
+[USFS v0.2.0-beta](https://github.com/hettica/usfs/releases/tag/v0.2.0-beta)
+is available for focused testing on AIX 7.3.
+Use an isolated, recoverable test host, not a production system.
 
 ## Build
 
@@ -28,11 +26,13 @@ make package
 
 ## Install and use
 
-Run as root on an isolated, recoverable AIX host:
+Download the AIX 7.3 archive from the
+[beta release](https://github.com/hettica/usfs/releases/tag/v0.2.0-beta)
+and follow the `README.md` inside it for verification and installation.
+After installation, run the following as root on the test host:
 
 ```sh
-# Install and check status
-rpm -ivh "build/packages/usfs-0.1.0-1.aix$(uname -v).$(uname -r).ppc.rpm"
+# Check status
 usfsctl
 
 ### Run memfs example
@@ -93,7 +93,7 @@ Possible profiles are `core`, `requests` (default), `full`.
 Normal USFS unload/reload uses a resident device-dispatch proxy and requires existing USFS users to be torn down. The separate, explicitly unsafe proxy-removal command can still cause a kernel fault. See [kernel proxy lifecycle](docs/kernel-proxy-lifecycle.md) for the protocol, maintenance commands, and verification requirements.
 Should not be reproducible during manual sequential execution of examples above.
 
-USFS mounts do not support record locks, ACLs, privilege control lists,
+USFS mounts do not support ACLs, privilege control lists,
 extended attributes, quotas, `fclear`, special-file creation, file `ioctl`,
 or `pathconf`/`fpathconf`. See
 [unsupported filesystem operations](docs/unsupported-operations.md) for the
@@ -102,9 +102,9 @@ complete list, observed errors, and important exceptions.
 ## Roadmap
 
 - Technical preview — completed.
-- First alpha release — published; current stage.
+- First alpha release — published.
+- Beta release — published; current stage.
 - Further testing, audit reports, and reliability improvements.
-- Beta release after further testing and stabilization.
 - Clarified compatibility and system requirements, documented WPAR support, performance tests.
 - First stable general-availability release.
 - s3fs and sshfs on AIX.
