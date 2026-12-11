@@ -7,6 +7,7 @@
 # Normal, resource-bounded USFS multi-day reliability campaign.
 
 set -u
+export LC_ALL=C
 
 ROOT=$(cd "$(dirname "$0")" && pwd)
 . "$ROOT/lib/common.ksh"
@@ -34,6 +35,7 @@ event()
 restore_runtime_config()
 {
     [ -n "$ORIGINAL_CONFIG" ] || return 0
+    [ "$RUNTIME_POLICY" = exercise ] || return 0
     _request=$(echo "$ORIGINAL_CONFIG" | awk -F= '$1 == "request_timeout_ms" {print $2}')
     _pager=$(echo "$ORIGINAL_CONFIG" | awk -F= '$1 == "pager_timeout_ms" {print $2}')
     _queue=$(echo "$ORIGINAL_CONFIG" | awk -F= '$1 == "max_outstanding_requests" {print $2}')
@@ -72,7 +74,8 @@ capture_failure()
 
 finish()
 {
-    _status=$CAMPAIGN_STATUS
+    typeset _status=$1
+    [ "$CAMPAIGN_STATUS" -eq 0 ] || _status=$CAMPAIGN_STATUS
     if [ -z "$RUN" ]; then
         trap - 0
         exit "$_status"
@@ -98,7 +101,12 @@ finish()
     exit "$_status"
 }
 
-[ "$#" -eq 1 ] || preflight_fail "usage: ./script.sh DAYS"
+CHECK_ONLY=0
+if [ "${1:-}" = --check ]; then
+    CHECK_ONLY=1
+    shift
+fi
+[ "$#" -eq 1 ] || preflight_fail "usage: ./script.sh [--check] DAYS"
 soak_is_uint "$1" || preflight_fail "DAYS must be an integer from 1 to 90"
 [ "$1" -ge 1 ] && [ "$1" -le 90 ] || preflight_fail "DAYS must be from 1 to 90"
 [ "$(id -u)" -eq 0 ] || preflight_fail "root is required"
@@ -134,14 +142,13 @@ while read _digest _file; do
     [ "$_actual" = "$_digest" ] || preflight_fail "checksum mismatch: $_file"
 done <"$ROOT/CHECKSUMS.sha256"
 
+[ "$TARGET" = "aix$(uname -v).$(uname -r)-ppc64" ] || preflight_fail "archive target $TARGET differs from host"
 _installed=$(rpm -q usfs 2>/dev/null) || preflight_fail "usfs RPM is not installed"
 [ "$_installed" = "$RPM_QUERY" ] ||
     preflight_fail "installed $_installed does not match archive $RPM_QUERY"
 rpm -K "$ROOT/$RPM_FILE" >/dev/null 2>&1 || preflight_fail "RPM signature/digest check failed"
-_verify="$ROOT/.rpm-verify.$$"
-rpm -V usfs >"$_verify" 2>&1 || { rm -f "$_verify"; preflight_fail "rpm -V usfs failed"; }
-[ ! -s "$_verify" ] || { sed -n '1,20p' "$_verify" >&2; rm -f "$_verify"; preflight_fail "installed RPM payload differs"; }
-rm -f "$_verify"
+_verify=$(rpm -Vp "$ROOT/$RPM_FILE" 2>&1) || preflight_fail "candidate RPM verification failed: $_verify"
+[ -z "$_verify" ] || preflight_fail "installed RPM payload differs: $_verify"
 /usr/sbin/lsdev -l usfs0 2>/dev/null | grep -q Available || preflight_fail "usfs0 is not Available"
 [ -c /dev/usfs0 ] || preflight_fail "/dev/usfs0 is not a character device"
 
@@ -162,6 +169,15 @@ soak_is_uint "$MEMORY_KIB" || preflight_fail "cannot determine sys0 realmem"
 
 RUN_BASE=${USFS_SOAK_WORKDIR:-$ROOT/runs}
 mkdir -p "$RUN_BASE" || preflight_fail "cannot create workspace"
+RUN_BASE=$(cd "$RUN_BASE" && pwd -P) || preflight_fail "cannot resolve workspace"
+case "$RUN_BASE" in
+    *[[:space:]]*) preflight_fail "choose a results path without whitespace for AIX mount reporting" ;;
+esac
+RUNTIME_POLICY=${USFS_SOAK_RUNTIME_POLICY:-exercise}
+case "$RUNTIME_POLICY" in
+    exercise|preserve) ;;
+    *) preflight_fail "USFS_SOAK_RUNTIME_POLICY must be exercise or preserve" ;;
+esac
 FREE_KIB=$(df -Pk "$RUN_BASE" | awk 'NR == 2 {print $4}')
 soak_is_uint "$FREE_KIB" || preflight_fail "cannot determine workspace free space"
 MIN_INITIAL_FREE_KIB=2097152
@@ -174,22 +190,6 @@ if [ "$TEST_UNDERSIZED" -eq 1 ]; then
 fi
 [ "$FREE_KIB" -ge "$MIN_INITIAL_FREE_KIB" ] ||
     preflight_fail "workspace does not meet the required free-space reserve"
-
-RUN="$RUN_BASE/run-$(date '+%Y%m%d-%H%M%S')-$$"
-mkdir -p "$RUN/state/daemons" "$RUN/state/workers" "$RUN/logs" \
-    "$RUN/diagnostics" \
-    "$RUN/mounts" "$RUN/fixture" "$RUN/hostile" || preflight_fail "cannot create run directory"
-: >"$RUN/events.log"
-trap 'capture_failure "campaign interrupted"; exit 1' HUP INT TERM
-trap finish 0
-
-if /usr/sbin/usfsctl trace start --profile requests \
-    --output "$RUN/diagnostics/usfs.trc" >"$RUN/diagnostics/trace-start.txt" 2>&1; then
-    TRACE_ACTIVE=1
-else
-    capture_failure "could not start the owned AIX trace session"
-    exit 1
-fi
 
 MEMFS_COUNT=$(soak_clamp $((CPUS / 2)) 2 4)
 MIRROR_COUNT=1
@@ -225,9 +225,44 @@ if [ -n "${USFS_SOAK_RESTART_SECONDS:-}" ]; then
     RESTART_INTERVAL_SECONDS=$USFS_SOAK_RESTART_SECONDS
 fi
 
+# Catch account, executable and host configuration errors before starting workers.
+# Pass the binary as an environment value, never as shell source.
+export USFS_ADMIN_PROBE="$ROOT/bin/usfs_admin_probe"
+su nobody -c '"$USFS_ADMIN_PROBE" --unprivileged' >/dev/null ||
+    preflight_fail "nobody must be able to execute the archived admin probe"
+KEXT_STATUS=$(/usr/sbin/usfsctl kexts) || preflight_fail "cannot inspect loaded kernel extensions"
+echo "$KEXT_STATUS" | awk -v build="build=$PROXY_BUILD" '$1=="proxy:" && $2=="loaded=yes" && $(NF-1)==build && $NF=="variant=release" {ok=1} END {exit !ok}' ||
+    preflight_fail "loaded proxy differs from candidate release"
+echo "$KEXT_STATUS" | awk -v build="build=$IMPLEMENTATION_BUILD" '$1=="implementation:" && $2=="loaded=yes" && $NF==build {ok=1} END {exit !ok}' ||
+    preflight_fail "loaded implementation differs from candidate release"
+/usr/sbin/usfsctl memory status >/dev/null || preflight_fail "cannot read kernel memory accounting"
+printf 'Host %s: %s processors, %s KiB RAM, %s KiB free, %s workers, %s memfs + %s mirror mounts\n' \
+    "$(uname -n)" "$CPUS" "$MEMORY_KIB" "$FREE_KIB" "$WORKER_COUNT" "$MEMFS_COUNT" "$MIRROR_COUNT"
+[ "$CHECK_ONLY" -eq 0 ] || exit 0
+
+RUN="$RUN_BASE/run-$(uname -n)-$(date '+%Y%m%d-%H%M%S')-$$"
+mkdir -p "$RUN/state/daemons" "$RUN/state/workers" "$RUN/logs" \
+    "$RUN/diagnostics" \
+    "$RUN/mounts" "$RUN/fixture" "$RUN/hostile" || preflight_fail "cannot create run directory"
+: >"$RUN/events.log"
+trap 'capture_failure "campaign interrupted"; exit 1' HUP INT TERM
+trap 'finish $?' 0
+
+if /usr/sbin/usfsctl trace start --profile requests \
+    --output "$RUN/diagnostics/usfs.trc" >"$RUN/diagnostics/trace-start.txt" 2>&1; then
+    TRACE_ACTIVE=1
+else
+    capture_failure "could not start the owned AIX trace session"
+    exit 1
+fi
+
 ORIGINAL_CONFIG=$(/usr/sbin/chusfs -l usfs0) || preflight_fail "cannot read runtime configuration"
 printf '%s\n' "$ORIGINAL_CONFIG" >"$RUN/runtime-original.txt"
 {
+    echo "host=$(uname -n)"
+    echo "aix_release=$(uname -v).$(uname -r)"
+    echo "rpm=$_installed"
+    echo "runtime_policy=$RUNTIME_POLICY"
     echo "start=$(date '+%Y-%m-%dT%H:%M:%S')"
     echo "duration_seconds=$DURATION"
     echo "cpus=$CPUS"
@@ -240,6 +275,15 @@ printf '%s\n' "$ORIGINAL_CONFIG" >"$RUN/runtime-original.txt"
     echo "restart_interval_seconds=$RESTART_INTERVAL_SECONDS"
     echo "archive_revision=${BUILD_REVISION:-unknown}"
 } >"$RUN/campaign.conf"
+
+echo "$KEXT_STATUS" >"$RUN/kexts.txt"
+/usr/bin/lslpp -Lc bos.rte >"$RUN/bos-rte.txt" 2>&1
+mkdir "$RUN/native" || { capture_failure "create native probe directory"; exit 1; }
+soak_run_with_deadline 60 "$ROOT/bin/shmat_growth_probe" "$RUN/native" >"$RUN/native/shmat.log" ||
+    { capture_failure "native SHM_MAP control failed"; exit 1; }
+dd if=/dev/zero of="$RUN/native/sharing" bs=8192 count=1 2>"$RUN/logs/sharing-setup.log" &&
+    soak_run_with_deadline 60 "$ROOT/bin/mapped_sharing_probe" "$RUN/native/sharing" >"$RUN/native/sharing.log" ||
+    { capture_failure "native mapped sharing control failed"; exit 1; }
 
 _fixture_index=0
 while [ "$_fixture_index" -lt 128 ]; do
@@ -256,8 +300,8 @@ start_daemon()
     _mount="$RUN/mounts/$_id"
     mkdir -p "$_mount"
     case "$_type" in
-        memfs) "$ROOT/bin/usfs_memfs" --size="$MEMFS_MIB" --inodes="$MEMFS_INODES" "$_mount" ;;
-        mirror) "$ROOT/bin/usfs_mirror" --source="$RUN/fixture" "$_mount" ;;
+        memfs) exec "$ROOT/bin/usfs_memfs" --size="$MEMFS_MIB" --inodes="$MEMFS_INODES" "$_mount" ;;
+        mirror) exec "$ROOT/bin/usfs_mirror" --source="$RUN/fixture" "$_mount" ;;
         *) return 2 ;;
     esac </dev/null >>"$RUN/logs/$_id.log" 2>&1 &
     _pid=$!
@@ -292,7 +336,7 @@ while [ "$_worker" -le "$WORKER_COUNT" ]; do
         _mode=readonly
     fi
     _mount=$(sed -n '1p' "$RUN/state/daemons/$_daemon.mount")
-    _seed=$((CAMPAIGN_SEED * 100 + _worker))
+    _seed=$(printf '%s%02d' "$CAMPAIGN_SEED" "$_worker")
     _status="$RUN/state/workers/worker$_worker.status"
     _pause="$RUN/state/daemons/$_daemon.pause"
     _fail_args=""
@@ -326,13 +370,15 @@ run_hostile()
     "$ROOT/bin/usfs_scenario_daemon" "$_mount" "$_scenario" "$_request_log" \
         </dev/null >>"$_daemon_log" 2>&1 &
     _hostile_pid=$!
+    echo "$_hostile_pid" >"$RUN/state/daemons/scenario.pid"
+    echo "$_mount" >"$RUN/state/daemons/scenario.mount"
     if ! soak_wait_mounted "$_mount" 30; then
         soak_bounded_kill "$_hostile_pid" TERM
         return 1
     fi
     case "$_case" in
         malformed-padding|malformed-count) soak_run_with_deadline 20 cat "$_mount/file" >/dev/null 2>&1 ;;
-        malformed-offset) soak_run_with_deadline 20 /usr/bin/ksh -c "echo x >'$_mount/file'" >/dev/null 2>&1 ;;
+        malformed-offset) soak_run_with_deadline 20 /usr/bin/ksh -c 'echo x >"$1"' write "$_mount/file" >/dev/null 2>&1 ;;
         reordered)
             ls "$_mount/file" >/dev/null 2>&1 & _first=$!
             ls "$_mount/dir" >/dev/null 2>&1 & _second=$!
@@ -347,22 +393,35 @@ run_hostile()
             return 1
         }
     fi
-    soak_bounded_kill "$_hostile_pid" TERM
+    soak_bounded_kill "$_hostile_pid" TERM || return 1
     soak_is_mounted "$_mount" && return 1
-    rm -f "$_request_log"
+    rm -f "$_request_log" "$RUN/state/daemons/scenario.pid"
 
-    "$ROOT/bin/usfs_scenario_daemon" "$_mount" "$ROOT/scenarios/clean.scn" \
+    USFS_SCENARIO_FULL_READS=1 USFS_SCENARIO_FILE_SIZE=8192 \
+        "$ROOT/bin/usfs_scenario_daemon" "$_mount" "$ROOT/scenarios/clean.scn" \
         "$RUN/hostile/recovery.requests" </dev/null >>"$_daemon_log" 2>&1 &
     _clean_pid=$!
+    echo "$_clean_pid" >"$RUN/state/daemons/scenario.pid"
     soak_wait_mounted "$_mount" 30 || { soak_bounded_kill "$_clean_pid" TERM; return 1; }
-    soak_run_with_deadline 20 cat "$_mount/file" >/dev/null 2>&1 || {
+    # The full-read fixture serves every requested range. Read one block to
+    # prove recovery without asking this synthetic peer to signal EOF.
+    if ! soak_run_with_deadline 20 dd if="$_mount/file" of="$RUN/hostile/recovery.block" bs=4096 count=1 2>"$RUN/logs/recovery-read.log" ||
+       [ ! -s "$RUN/hostile/recovery.block" ]; then
         soak_run_with_deadline 30 umount "$_mount" >/dev/null 2>&1
         soak_bounded_kill "$_clean_pid" TERM
         return 1
-    }
+    fi
+    # memfs rejects O_RSHARE by design. The clean scenario peer accepts it,
+    # so this probe observes the kernel's last-writable-unmap behavior.
+    if [ $((HOSTILE_INDEX % 14)) -eq 0 ]; then
+        soak_run_with_deadline 60 "$ROOT/bin/mapped_sharing_probe" "$_mount/file" >"$RUN/state/sharing.log" 2>"$RUN/logs/sharing.log" &&
+            cmp "$RUN/native/sharing.log" "$RUN/state/sharing.log" || return 1
+        event "MAPPED_SHARING_PASSED"
+    fi
     soak_run_with_deadline 30 umount "$_mount" >/dev/null 2>&1 || return 1
     soak_bounded_kill "$_clean_pid" TERM || return 1
-    rm -f "$RUN/hostile/recovery.requests" "$RUN/hostile/current"
+    rm -f "$RUN/hostile/recovery.requests" "$RUN/hostile/current" \
+        "$RUN/state/daemons/scenario.pid" "$RUN/state/daemons/scenario.mount"
     event "HOSTILE_RECOVERED case=$_case seed=$_seed"
     return 0
 }
@@ -409,20 +468,36 @@ restart_daemon()
     event "DAEMON_RESTART id=$_id style=$_style"
 }
 
+check_release_io()
+{
+    typeset directory="$RUN/mounts/memfs1"
+    soak_run_with_deadline 60 "$ROOT/bin/record_lock_probe" "$directory/soak-lock" || return 1
+    soak_run_with_deadline 60 "$ROOT/bin/shmat_growth_probe" "$directory" >"$RUN/state/shmat.log" || return 1
+    cmp "$RUN/native/shmat.log" "$RUN/state/shmat.log" || return 1
+    rm -f "$directory/soak-lock"
+}
+
 HOSTILE_CASES="malformed-version malformed-opcode malformed-unique malformed-length malformed-body malformed-padding malformed-count malformed-offset duplicate reordered delayed unsolicited random-bytes disconnect"
 HOSTILE_INDEX=0
 START_TIME=$(date +%s)
 END_TIME=$((START_TIME + DURATION))
+NEXT_RELEASE_IO=$START_TIME
 NEXT_MONITOR=$START_TIME
 NEXT_HOSTILE=$START_TIME
 NEXT_ADMIN=$((START_TIME + 10))
 NEXT_RESTART=$((START_TIME + RESTART_INTERVAL_SECONDS))
 NEXT_HEARTBEAT=$((START_TIME + 900))
 RESTART_NUMBER=0
+ADMIN_NUMBER=0
 
 event "CAMPAIGN_START duration=$DURATION"
 while [ "$(date +%s)" -lt "$END_TIME" ]; do
     NOW=$(date +%s)
+    if [ "$NOW" -ge "$NEXT_RELEASE_IO" ]; then
+        check_release_io >"$RUN/logs/release-io.log" 2>&1 || { capture_failure "record lock or mapped I/O check failed"; exit 1; }
+        event "RELEASE_IO_PASSED"
+        NEXT_RELEASE_IO=$((NOW + 1800))
+    fi
     if [ "$NOW" -ge "$NEXT_HOSTILE" ]; then
         _case_index=0
         _selected=""
@@ -442,23 +517,28 @@ while [ "$(date +%s)" -lt "$END_TIME" ]; do
             capture_failure "public administrative probe failed"
             exit 1
         }
-        su nobody -c "$ROOT/bin/usfs_admin_probe --unprivileged" \
+        su nobody -c '"$USFS_ADMIN_PROBE" --unprivileged' \
             >>"$RUN/logs/admin.log" 2>&1 || {
             capture_failure "unprivileged administrative denial probe failed"
             exit 1
         }
-        if [ $((HOSTILE_INDEX % 2)) -eq 0 ]; then
-            _request=45000; _pager=15000; _queue=128
+        if [ "$RUNTIME_POLICY" = exercise ]; then
+            if [ $((ADMIN_NUMBER % 2)) -eq 0 ]; then
+                _request=45000; _pager=15000; _queue=128
+            else
+                _request=30000; _pager=10000; _queue=256
+            fi
+            /usr/sbin/chusfs -l usfs0 -a request_timeout_ms="$_request" \
+                -a pager_timeout_ms="$_pager" -a max_outstanding_requests="$_queue" \
+                >>"$RUN/logs/admin.log" 2>&1 || {
+                capture_failure "safe runtime policy toggle failed"
+                exit 1
+            }
+            ADMIN_NUMBER=$((ADMIN_NUMBER + 1))
+            event "ADMIN_PROBE request=$_request pager=$_pager queue=$_queue"
         else
-            _request=30000; _pager=10000; _queue=256
+            event "ADMIN_PROBE policy=preserve"
         fi
-        /usr/sbin/chusfs -l usfs0 -a request_timeout_ms="$_request" \
-            -a pager_timeout_ms="$_pager" -a max_outstanding_requests="$_queue" \
-            >>"$RUN/logs/admin.log" 2>&1 || {
-            capture_failure "safe runtime policy toggle failed"
-            exit 1
-        }
-        event "ADMIN_PROBE request=$_request pager=$_pager queue=$_queue"
         NEXT_ADMIN=$((NOW + 600))
     fi
     if [ "$NOW" -ge "$NEXT_RESTART" ]; then
@@ -488,7 +568,8 @@ while [ "$(date +%s)" -lt "$END_TIME" ]; do
                 exit 1
             }
         done
-        for _status in "$RUN"/state/workers/*.status; do
+        for _worker_file in "$RUN"/state/workers/*.pid; do
+            _status=${_worker_file%.pid}.status
             [ -f "$_status" ] || { capture_failure "worker status missing: $_status"; exit 1; }
             grep -q '^state=failed$' "$_status" && { capture_failure "worker reported failure: $_status"; exit 1; }
             _timestamp=$(awk -F= '$1 == "timestamp" {print $2}' "$_status")
@@ -499,7 +580,11 @@ while [ "$(date +%s)" -lt "$END_TIME" ]; do
         # Count the host workspace once, without traversing live USFS mounts.
         # Those trees are being renamed/removed and mirror data is already
         # counted through the backing fixture. Never accept a partial du sum.
-        _usage=$(du -skx "$RUN") || { capture_failure "workspace usage measurement failed"; exit 1; }
+        # A worker may rename its temporary status file between readdir and
+        # stat. Retry a failed measurement once using a fresh traversal.
+        _usage=$(du -skx "$RUN" 2>"$RUN/logs/disk-check.log") ||
+            _usage=$(du -skx "$RUN" 2>>"$RUN/logs/disk-check.log") ||
+            { capture_failure "workspace usage measurement failed"; exit 1; }
         USED_KIB=$(printf '%s\n' "$_usage" | awk 'NR == 1 {print $1}')
         soak_is_uint "$FREE_KIB" && soak_is_uint "$USED_KIB" || {
             capture_failure "invalid workspace usage measurement"
@@ -508,14 +593,22 @@ while [ "$(date +%s)" -lt "$END_TIME" ]; do
         [ "$FREE_KIB" -ge "$MIN_RUNTIME_FREE_KIB" ] || { capture_failure "workspace free space fell below its reserved minimum"; exit 1; }
         [ "$USED_KIB" -le "$MAX_RUN_KIB" ] || { capture_failure "campaign workspace exceeded its bounded maximum"; exit 1; }
         /usr/sbin/chusfs -l usfs0 >"$RUN/state/runtime.status" 2>&1 || { capture_failure "runtime policy monitor failed"; exit 1; }
+        /usr/sbin/usfsctl memory status >"$RUN/state/memory.status" || { capture_failure "kernel memory monitor failed"; exit 1; }
         NEXT_MONITOR=$((NOW + 60))
     fi
     if [ "$NOW" -ge "$NEXT_HEARTBEAT" ]; then
         event "HEARTBEAT elapsed=$((NOW - START_TIME)) free_kib=$FREE_KIB"
+        { date -u; cat "$RUN/state/memory.status"; } >>"$RUN/memory-history.log"
         NEXT_HEARTBEAT=$((NOW + 900))
     fi
     sleep 2
 done
 
-touch "$RUN/state/stop"
+touch "$RUN/state/stop" || { capture_failure "cannot signal worker shutdown"; exit 1; }
+for worker_file in "$RUN"/state/workers/*.pid; do
+    worker_pid=$(cat "$worker_file")
+    soak_wait_pid_gone "$worker_pid" 90 && wait "$worker_pid" &&
+        grep -qx 'state=completed' "${worker_file%.pid}.status" ||
+        { capture_failure "worker $worker_pid did not complete successfully"; exit 1; }
+done
 exit 0

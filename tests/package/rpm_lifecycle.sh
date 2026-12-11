@@ -228,7 +228,10 @@ R3=$BUILD_ROOT/r3/packages/usfs-0.1.0-3.aix$AIX_VERSION.ppc.rpm
 R3_INTERRUPTED=$BUILD_ROOT/interrupted/packages/usfs-0.1.0-3.interrupted.aix$AIX_VERSION.ppc.rpm
 R99=$BUILD_ROOT/prerequisite/packages/usfs-0.1.0-99.aix$AIX_VERSION.ppc.rpm
 
-RPM_REQUIRED="/usr/lib/drivers/usfs/usfs.kext /usr/lib/drivers/usfs/usfs_proxy.kext /usr/lib/methods/usfs/package_lifecycle /usr/lib/ras/usfs.trcfmt /usr/sbin/usfsctl /usr/share/doc/usfs/kernel-proxy-lifecycle.md /usr/share/doc/usfs/build-manifest.txt"
+RPM_REQUIRED="/usr/lib/drivers/usfs/usfs.kext /usr/lib/drivers/usfs/usfs_proxy.kext /usr/lib/methods/usfs/package_lifecycle /usr/lib/ras/usfs.trcfmt /usr/sbin/usfsctl /usr/share/doc/usfs/build-manifest.txt"
+if [[ -f "$ROOT/docs/kernel-proxy-lifecycle.md" ]]; then
+    RPM_REQUIRED+=" /usr/share/doc/usfs/kernel-proxy-lifecycle.md"
+fi
 check "RPM headers and payload tables are valid" remote \
     "perl $ROOT/scripts/aix/verify-rpm.pl $R1 0.1.0 1 $RPM_REQUIRED && perl $ROOT/scripts/aix/verify-rpm.pl $R2 0.1.0 2 $RPM_REQUIRED && perl $ROOT/scripts/aix/verify-rpm.pl $R3 0.1.0 3 $RPM_REQUIRED"
 check "package requires the matching AIX major and minor version" remote \

@@ -679,22 +679,17 @@ foreach(_tool IN ITEMS usfs_scenario_daemon usfs_io_probe usfs_soak_worker usfs_
     usfs_common_target(_usfs_soak_${_short})
     usfs_set_output(_usfs_soak_${_short} "${CMAKE_BINARY_DIR}/soak-bin" "${_tool}")
 endforeach()
+foreach(_probe IN ITEMS record_lock_probe mapped_sharing_probe shmat_growth_probe)
+    add_executable(_usfs_soak_${_probe} EXCLUDE_FROM_ALL "tests/e2e/fixtures/${_probe}.c")
+    usfs_common_target(_usfs_soak_${_probe})
+    usfs_set_output(_usfs_soak_${_probe} "${CMAKE_BINARY_DIR}/soak-bin" "${_probe}")
+endforeach()
 add_custom_target(_usfs_soak_tools DEPENDS
+    _usfs_soak_record_lock_probe _usfs_soak_mapped_sharing_probe _usfs_soak_shmat_growth_probe
     # The scenario peer uses the shared validator for the current wire contract.
     _usfs_soak_scenario_daemon _usfs_soak_io_probe
     _usfs_soak_soak_worker _usfs_soak_admin_probe)
 target_sources(_usfs_soak_scenario_daemon PRIVATE src/common/usfs_validate.c)
-add_custom_target(soak
-    COMMAND bash "${CMAKE_SOURCE_DIR}/scripts/aix/build-soak.sh"
-        "${CMAKE_SOURCE_DIR}" "${CMAKE_BINARY_DIR}"
-        "${USFS_PACKAGE_VERSION}" "${USFS_PACKAGE_RELEASE}"
-        "${USFS_SOAK_REVISION}" "${USFS_RPM_FILE}"
-        "${CMAKE_HOST_SYSTEM_VERSION}"
-    BYPRODUCTS "${USFS_SOAK_PATH}" "${USFS_SOAK_PATH}.sha256"
-    DEPENDS package _usfs_soak_tools
-        "${CMAKE_SOURCE_DIR}/scripts/aix/build-soak.sh"
-    VERBATIM)
-
 message(STATUS "USFS public targets: package (default), test, test-e2e, coverage, soak")
 message(STATUS "Artifacts will be written below ${CMAKE_BINARY_DIR}")
 
@@ -717,6 +712,7 @@ foreach(_variant IN ITEMS release testing coverage)
     string(SHA256 _implementation_identity "${_implementation_identity_input}:${_variant}")
     string(SUBSTRING "${_implementation_identity}" 0 40 _implementation_identity)
     if(_variant STREQUAL release)
+        set(_release_implementation_id "${_implementation_identity}")
         set(_implementation_core_target _usfs_kernel_release_objects)
     else()
         set(_implementation_core_target _usfs_kernel_${_variant}_core)
@@ -743,6 +739,9 @@ foreach(_variant IN ITEMS release testing coverage)
     usfs_kernel_objects(_usfs_proxy_${_variant}_objects src/kernel/proxy/proxy.c)
     string(SHA256 _proxy_identity "${_proxy_identity_input}:${_variant}")
     string(SUBSTRING "${_proxy_identity}" 0 40 _proxy_identity)
+    if(_variant STREQUAL release)
+        set(_release_proxy_id "${_proxy_identity}")
+    endif()
     target_compile_definitions(_usfs_proxy_${_variant}_objects PRIVATE
         USFS_PROXY_VARIANT="${_variant}" USFS_PROXY_BUILD_ID="${_proxy_identity}")
     if(NOT _variant STREQUAL release)
@@ -781,3 +780,14 @@ foreach(_variant IN ITEMS release testing coverage)
     add_custom_target(_usfs_proxy_${_variant} DEPENDS "${_proxy_dir}/usfs_proxy.kext")
     add_dependencies(_usfs_kernel_${_variant} _usfs_proxy_${_variant})
 endforeach()
+
+add_custom_target(soak
+    COMMAND bash "${CMAKE_SOURCE_DIR}/scripts/aix/build-soak.sh"
+        "${CMAKE_SOURCE_DIR}" "${CMAKE_BINARY_DIR}"
+        "${USFS_PACKAGE_VERSION}" "${USFS_PACKAGE_RELEASE}"
+        "${USFS_SOAK_REVISION}" "${USFS_RPM_FILE}"
+        "${CMAKE_HOST_SYSTEM_VERSION}" "${_release_proxy_id}" "${_release_implementation_id}"
+    BYPRODUCTS "${USFS_SOAK_PATH}" "${USFS_SOAK_PATH}.sha256"
+    DEPENDS package _usfs_soak_tools
+        "${CMAKE_SOURCE_DIR}/scripts/aix/build-soak.sh"
+    VERBATIM)

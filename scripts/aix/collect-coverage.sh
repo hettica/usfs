@@ -162,7 +162,7 @@ run_logged coverage make coverage
 
 # These journeys test production installation and archive behavior, so their
 # release binaries are intentionally separate from instrumented measurements.
-# Both restore the ordinary release installation before returning.
+# The exit handler restores this build after the package journeys finish.
 USFS_PACKAGE_TEST_BUILD="$build_directory/package-lifecycle"
 export USFS_PACKAGE_TEST_BUILD
 run_logged rpm-lifecycle bash "$source_directory/tests/package/rpm_lifecycle.sh"

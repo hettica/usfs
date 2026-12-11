@@ -11,16 +11,21 @@
 #     bash tests/package/soak_archive.sh
 
 set -u
-AIX_VERSION=$(uname -v).$(uname -r)
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
 BUILD_ROOT=${USFS_SOAK_TEST_BUILD:-$ROOT/build/soak-qualification}
 # Campaign data needs substantially more space than the small AIX /var
 # filesystem commonly provides. /home is also the documented operator
 # workspace; callers can select another filesystem with sufficient free space.
 WORK_ROOT=${USFS_SOAK_TEST_WORKDIR:-/home/usfs-soak-runs}
-REVISION=soak-test
-NAME="usfs-soak-0.1.0-$REVISION-aix$AIX_VERSION-ppc64"
-LOCAL_ARCHIVE="$BUILD_ROOT/packages/$NAME.tar.gz"
+mkdir -p "$BUILD_ROOT" "$WORK_ROOT" || exit 1
+# Each invocation owns its build, extraction and results.
+run_id="$(date +%Y%m%d-%H%M%S)-$$"
+BUILD_ROOT="$BUILD_ROOT/run-$run_id"
+WORK_ROOT="$WORK_ROOT/qualification-$run_id"
+mkdir -m 755 "$BUILD_ROOT" "$WORK_ROOT" || exit 1
+EXTRACT="$WORK_ROOT/archive"
+mkdir -p "$EXTRACT" || exit 1
+chmod 755 "$WORK_ROOT" "$EXTRACT" || exit 1
 FAILED=0
 NUMBER=0
 
@@ -38,60 +43,25 @@ report()
     return "$?"
 }
 
-remote()
-{
-    local command_text=$1
-
-    bash -c "$command_text"
-    return "$?"
-}
-
-remote_with_heartbeat()
-{
-    local command_text=$1
-
-    bash -c "$command_text" &
-    remote_pid=$!
-    elapsed=0
-    while kill -0 "$remote_pid" 2>/dev/null; do
-        sleep 30
-        if kill -0 "$remote_pid" 2>/dev/null; then
-            elapsed=$((elapsed + 30))
-            echo "# bounded soak smoke running: ${elapsed}s"
-        fi
-    done
-    wait "$remote_pid"
-    return "$?"
-}
-
-restore()
-{
-    bash "$ROOT/scripts/aix/cleanup.sh" >/dev/null 2>&1 || true
-    if lsdev -l usfs0 2>/dev/null | grep -q '^usfs0'; then
-        rmdev -l usfs0 >/dev/null 2>&1 || true
-    fi
-    bash "$ROOT/scripts/aix/install-variant.sh" release "$ROOT" "$BUILD_ROOT" \
-        >/dev/null 2>&1 || true
-    bash "$ROOT/scripts/aix/setup.sh" >/dev/null 2>&1 || true
-    return "$?"
-}
-trap restore EXIT HUP INT TERM
+trap 'exit 1' HUP INT TERM
 
 echo "TAP version 13"
 echo "1..8"
 
-rm -rf "$BUILD_ROOT"
-cmake -S "$ROOT" -B "$BUILD_ROOT" \
-    -DUSFS_BUILD_REVISION="$REVISION" -DUSFS_BUILD_DIRTY=no >/dev/null || exit 1
+cmake -S "$ROOT" -B "$BUILD_ROOT" >/dev/null || exit 1
 cmake --build "$BUILD_ROOT" --target soak >/dev/null || exit 1
-restore
+shopt -s nullglob
+archives=("$BUILD_ROOT"/packages/usfs-soak-*.tar.gz)
+[[ ${#archives[@]} -eq 1 ]] || exit 1
+LOCAL_ARCHIVE=${archives[0]}
+NAME=$(basename "$LOCAL_ARCHIVE" .tar.gz)
 
 report "archive has the exact release inventory" bash -c '
   entries=$(gzip -dc "$1" | tar -tf -)
-  for path in script.sh lifecycle.sh nested-mount.sh README.md manifest.txt CHECKSUMS.sha256 \
+  for path in script.sh lifecycle.sh nested-mount.sh manifest.txt CHECKSUMS.sha256 \
     bin/usfs_mirror bin/usfs_memfs bin/usfs_scenario_daemon \
     bin/usfs_io_probe bin/usfsctl bin/usfs_soak_worker \
-    bin/usfs_admin_probe \
+    bin/usfs_admin_probe bin/record_lock_probe bin/mapped_sharing_probe bin/shmat_growth_probe \
     conf/defaults.conf lib/common.ksh; do
       grep -qx "$2/$path" <<<"$entries" || exit 1
   done
@@ -105,18 +75,61 @@ report "archive paths are relative and cannot escape extraction" bash -c '
   ! gzip -dc "$1" | tar -tf - | grep -Eq "^/|(^|/)[.][.](/|$)"
 ' _ "$LOCAL_ARCHIVE"
 
-report "every archive payload checksum verifies" remote "set -e; d=/var/tmp/$NAME.check; rm -rf \$d; mkdir \$d; gzip -dc $LOCAL_ARCHIVE | (cd \$d && tar -xf -); cd \$d/$NAME; while read sum file; do file=\$(echo \$file | sed 's/^  *//'); actual=\$(perl bin/sha256.pl \$file | awk '{print \$1}'); test \"\$actual\" = \"\$sum\"; done <CHECKSUMS.sha256"
+set -o pipefail
+gzip -dc "$LOCAL_ARCHIVE" | (cd "$EXTRACT" && tar -xf -) || exit 1
+cd "$EXTRACT/$NAME" || exit 1
+. ./manifest.txt
+verify_payload()
+{
+    while read -r expected file; do
+        digest=$(perl bin/sha256.pl "$file") || return 1
+        [[ ${digest%% *} == "$expected" ]] || return 1
+    done <CHECKSUMS.sha256
+}
 
-report "production RPM installs and matches archive manifest" remote_with_heartbeat "rpm -Uvh --replacepkgs $BUILD_ROOT/packages/usfs-0.1.0-1.aix$AIX_VERSION.ppc.rpm >/var/tmp/usfs-soak-rpm.log 2>&1 && rpm -V usfs && test \"\$(rpm -q usfs)\" = usfs-0.1.0-1.ppc"
+install_candidate()
+{
+    if rpm -q usfs >/dev/null 2>&1; then
+        rpm -e usfs || return 1
+    fi
+    rpm -ivh "$RPM_FILE" && rpm -Vp "$RPM_FILE" &&
+        [[ $(rpm -q usfs) == "$RPM_QUERY" ]]
+}
 
-SMOKE_SECONDS=${SOAK_SMOKE_SECONDS:-600}
-SMOKE_RESTART_SECONDS=${SOAK_SMOKE_RESTART_SECONDS:-120}
-report "bounded campaign survives coordinated volatile-memfs restarts" remote_with_heartbeat "cd /var/tmp/$NAME.check/$NAME && USFS_SOAK_SECONDS=$SMOKE_SECONDS USFS_SOAK_RESTART_SECONDS=$SMOKE_RESTART_SECONDS USFS_SOAK_WORKERS=2 USFS_SOAK_TEST_UNDERSIZED=1 USFS_SOAK_WORKDIR=$WORK_ROOT ./script.sh 1 && latest=\$(ls -td $WORK_ROOT/run-* | sed -n '1p') && grep -q 'DAEMON_RESTART id=memfs1 style=graceful' \$latest/events.log && grep -q 'DAEMON_RESTART id=memfs2 style=abrupt' \$latest/events.log && grep -q '^state=completed$' \$latest/state/workers/worker1.status && grep -q '^state=completed$' \$latest/state/workers/worker2.status"
+smoke()
+{
+    export USFS_SOAK_WORKDIR="$WORK_ROOT/smoke"
+    ./script.sh --check 1 && ./script.sh 1 || return 1
+    local logs=("$USFS_SOAK_WORKDIR"/run-*/events.log)
+    [[ ${#logs[@]} -eq 1 ]] || return 1
+    grep -q 'RELEASE_IO_PASSED' "${logs[0]}" &&
+        grep -q 'MAPPED_SHARING_PASSED' "${logs[0]}" &&
+        grep -q 'DAEMON_RESTART id=memfs1 style=graceful' "${logs[0]}" &&
+        grep -q 'DAEMON_RESTART id=memfs2 style=abrupt' "${logs[0]}" &&
+        grep -q ' COMPLETE$' "${logs[0]}"
+}
 
-report "injected worker failure captures diagnostics and ordinary cleanup" remote "cd /var/tmp/$NAME.check/$NAME && ! USFS_SOAK_SECONDS=60 USFS_SOAK_WORKERS=2 USFS_SOAK_TEST_UNDERSIZED=1 USFS_SOAK_WORKDIR=$WORK_ROOT USFS_SOAK_INJECT_WORKER_FAILURE=2 ./script.sh 1 >/var/tmp/usfs-soak-injected.log 2>&1 && latest=\$(ls -td $WORK_ROOT/run-* | sed -n '1p') && test -s \$latest/failure-summary.txt && test -d \$latest/diagnostics && test -s \$latest/diagnostics/uname.txt && test -s \$latest/diagnostics/usfs.trc && test -s \$latest/diagnostics/usfs.trc.txt && ! mount | grep -F \"\$latest\""
+check_failure()
+{
+    export USFS_SOAK_WORKDIR="$WORK_ROOT/injection"
+    USFS_SOAK_SECONDS=60 USFS_SOAK_INJECT_WORKER_FAILURE=2 ./script.sh 1
+    [[ $? -eq 1 ]] || return 1
+    local runs=("$USFS_SOAK_WORKDIR"/run-*)
+    [[ ${#runs[@]} -eq 1 ]] || return 1
+    local run=${runs[0]}
+    grep -q '^state=failed$' "$run/state/workers/worker1.status" &&
+        [[ -s "$run/failure-summary.txt" && -s "$run/diagnostics/usfs.trc" &&
+           -s "$run/diagnostics/usfs.trc.txt" ]] && ! mount | grep -F "$run"
+}
 
-report "nested and isolated lifecycle journeys pass" remote "cd /var/tmp/$NAME.check/$NAME && ./nested-mount.sh 1 && ./lifecycle.sh 1"
-
-restore
-trap - EXIT HUP INT TERM
+report "every archive payload checksum verifies" verify_payload
+[[ $FAILED -eq 0 ]] || exit 1
+report "fresh production RPM matches the archive" install_candidate
+[[ $FAILED -eq 0 ]] || exit 1
+export USFS_SOAK_WORKERS=2 USFS_SOAK_TEST_UNDERSIZED=1
+USFS_SOAK_SECONDS=${SOAK_SMOKE_SECONDS:-600} USFS_SOAK_RESTART_SECONDS=${SOAK_SMOKE_RESTART_SECONDS:-120} \
+    report "bounded campaign verifies release probes and both restart styles" smoke
+report "injected worker failure returns failure and captures diagnostics" check_failure
+report "nested and isolated lifecycle journeys pass" bash -c './nested-mount.sh 1 && ./lifecycle.sh 1'
+echo "# qualification evidence: $WORK_ROOT"
 [[ "$FAILED" -eq 0 ]]

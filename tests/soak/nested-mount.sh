@@ -18,14 +18,16 @@ soak_is_uint "$1" && [ "$1" -ge 1 ] && [ "$1" -le 100 ] || {
     echo "usfs0 is not Available" >&2; exit 2;
 }
 
-BASE=${USFS_NESTED_WORKDIR:-/var/tmp/usfs-nested.$$}
-mkdir -p "$BASE" || exit 2
+parent=${USFS_NESTED_WORKDIR:-/var/tmp}
+mkdir -p "$parent" || exit 2
+BASE="$parent/usfs-nested.$$"
+mkdir -m 700 "$BASE" || exit 2
 LEFTOVERS=""
 
 cleanup()
 {
-    [ -n "${CHILD_MOUNT:-}" ] && soak_is_mounted "$CHILD_MOUNT" && umount "$CHILD_MOUNT" >/dev/null 2>&1
-    [ -n "${PARENT_MOUNT:-}" ] && soak_is_mounted "$PARENT_MOUNT" && umount "$PARENT_MOUNT" >/dev/null 2>&1
+    [ -n "${CHILD_MOUNT:-}" ] && soak_is_mounted "$CHILD_MOUNT" && { umount "$CHILD_MOUNT" || LEFTOVERS="$CHILD_MOUNT"; }
+    [ -n "${PARENT_MOUNT:-}" ] && soak_is_mounted "$PARENT_MOUNT" && { umount "$PARENT_MOUNT" || LEFTOVERS="$PARENT_MOUNT"; }
     [ -n "${CHILD_PID:-}" ] && soak_bounded_kill "$CHILD_PID" TERM
     [ -n "${PARENT_PID:-}" ] && soak_bounded_kill "$PARENT_PID" TERM
     [ -n "$LEFTOVERS" ] || rm -rf "$BASE"

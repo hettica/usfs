@@ -19,8 +19,10 @@ soak_is_uint "$1" && [ "$1" -ge 1 ] && [ "$1" -le 100 ] || {
     echo "usfs0 is not Available" >&2; exit 2;
 }
 
-BASE=${USFS_LIFECYCLE_WORKDIR:-/var/tmp/usfs-lifecycle.$$}
-mkdir -p "$BASE" || exit 2
+parent=${USFS_LIFECYCLE_WORKDIR:-/var/tmp}
+mkdir -p "$parent" || exit 2
+BASE="$parent/usfs-lifecycle.$$"
+mkdir -m 700 "$BASE" || exit 2
 ORIGINAL=$(/usr/sbin/chusfs -l usfs0) || exit 2
 PIDS=""
 MOUNTS=""
